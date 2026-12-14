@@ -559,7 +559,7 @@ async function liveProvider(pid, account, paths) {
 async function adoptCreatedTempProvider(account, paths) {
   if (account.routeEnabled === undefined) throw new Error("temporary-quota control requires explicit route management");
   const provider = await liveProvider(account.providerId, account, paths);
-  if (!provider.off) throw new Error("new temporary-quota provider must start off");
+  if (!provider.off) return "manual-on";
   let control;
   try { control = JSON.parse(await readFile(paths.control, "utf8")); }
   catch (error) { if (error.code !== "ENOENT") throw new Error("provider control journal unreadable"); control = { managed: {}, manualOn: {}, pending: {} }; }
@@ -569,6 +569,7 @@ async function adoptCreatedTempProvider(account, paths) {
   delete control.manualOn[account.providerId];
   control.managed[account.providerId] = true;
   await writeJsonAtomic(paths.control, control);
+  return "managed-off";
 }
 
 async function applyTempQuota(account, available, state, paths, cfg, options = {}) {
@@ -617,6 +618,12 @@ async function applyTempQuota(account, available, state, paths, cfg, options = {
       return "pending-unknown";
     }
   }
+  if (options.release && !provider.off && has(control.managed, pid)) {
+    delete control.managed[pid];
+    delete control.manualOn[pid];
+    await save();
+    return "released-on";
+  }
   if (!provider.off && has(control.managed, pid)) {
     control.manualOn[pid] = true;
     delete control.managed[pid];
@@ -655,7 +662,7 @@ async function releaseTempQuotaProviderLocked(paths, providerId) {
   catch (error) { if (error.code === "ENOENT") return "not-managed"; throw new Error("provider control journal unreadable"); }
   if (!control?.managed?.[providerId] && !control?.pending?.[providerId]) return "not-managed";
   const state = (await readJson(paths.state, { accounts: {} })) ?? { accounts: {} };
-  return applyTempQuota(account, 0, state, paths, cfg, { forceOn: true });
+  return applyTempQuota(account, 0, state, paths, cfg, { forceOn: true, release: true });
 }
 
 async function releaseTempQuotaProvider(paths, providerId) {
