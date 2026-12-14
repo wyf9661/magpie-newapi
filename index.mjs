@@ -1,27 +1,23 @@
-// newapi-checkin: Magpie 插件 —— New API 站点每日签到 + 余额读取 + API key 同步。
+// newapi-checkin: Magpie 插件 —— New API 多站点管理中心。
+// 每个站点仍是独立的原生 Magpie custom provider；本插件负责管理账号、签到、余额、临时额度与公告。
 //
-// 安全红线（写死，无开关）：
-//   - 绝不创建/删除站点的 API token，只读取已有 token 并 reveal 其 key 做比对；
-//   - 绝不发送模型/聊天/测活请求，不参与路由（provider 0 模型）；
-//   - 签到只在状态显示未签时 POST 一次，遇 Turnstile 求解后重试一次，不刷接口。
+// 安全边界：不创建/删除站点 API token，不发 chat/completion 请求，不探测服务活性；
+// provider 模型目录只在显式或调度的 provider ensure 中通过只读模型列表刷新获取。远端 JS 挑战一律不执行。
 //
-// 写盘约定（v2，重要）：
-//   - 分组改动一律走 `magpie group set`，不再整份重写 providers.json；
-//     magpie 自己的写入器带锁，插件只做"读现状 → 算目标 → 让 magpie 写"。
-//   - provider off/on 与 key 同步均使用原生 CLI，加锁合并；provider 状态回读 magpie providers，
-//     不读异步写盘中的 providers.json；绝不整档替换。
-//   - provider-control.json 独立持久化插件管理权/手动 on 豁免/待确认开关操作。
-//   - state.json / claims 是插件自己的文件，照旧原子写。
+// 写盘约定：
+//   - provider 创建、key、模型目录与开关全部交给 Magpie 原生 CLI；不整档重写 providers.json。
+//   - provider 创建/最终启用写入 providers-managed.json journal；临时额度的开关所有权写入 provider-control.json。
+//   - provider 实时 on/off 读 Magpie CLI；providers.json 只用于绑定身份校验。
+//   - accounts/state/history/notices/claims 都是插件私有数据，原子写入且不返回凭据。
 //
 // 配置与状态放在 <magpie config>/newapi-checkin/：
-//   accounts.json  { schedule:{time,timeZone}, solver:{enabled,baseUrl,apiKey,timeoutSeconds},
-//                    dryRun?:true,
-//                    accounts:[{name,siteUrl,userId,accessToken,providerId,enabled,checkinEnabled,
-//                               tempQuota,tempQuotaMinUsd,checkinTime,proxy}] }
+//   accounts.json  { schedule:{time,timeZone}, solver:{enabled,baseUrl,apiKey,timeoutSeconds}, dryRun?:true,
+//                    accounts:[{name,siteUrl,userId,accessToken,apiKey?,providerId,enabled,checkinEnabled,
+//                               routeEnabled,tempQuota,tempQuotaMinUsd,checkinTime,proxy}] }
+// 新站点默认 routeEnabled=true；既有配置缺省时保持 unmanaged，避免升级时擅自新增/启用路由 provider。
 //   state.json     每站最近一次运行结果（余额/签到/key 同步/临时额度）
-// 临时额度：账号设 tempQuota:true 时每 5 分钟查签到接口的 grants 池，把
-//   {availableUsd, expiresAt} 记进 state.json 给路由插件用。
-//   本插件只决定「这个 provider 还能不能用」——额度低于阈值就置 off，回来再开；
+// 临时额度：账号设 tempQuota:true 且 routeEnabled:true 时每 5 分钟读取 grants 或 active_bonus，
+//   把 {availableUsd, expiresAt} 记进 state.json。低于阈值时关闭插件创建/明确接管的 provider；
 //   不碰分组、不碰顺序、不碰权重。分布决策归 route-tuner。
 // 单站签到时间：账号设 checkinTime:"08:00" 后不在全局时间签到，改到该时间单独签
 //   （当天错过会补签，claims/checkin-<providerId>-<日期> 防重复，失败最多重试 3 次）。
@@ -45,7 +41,8 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { createContext, runInContext } from "node:vm";
+import { accountDay, assertProviderId, endpointBase, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
+import { assertBinding, createHub } from "./hub.mjs";
 
 const PROVIDER = "newapi-checkin";
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
@@ -67,6 +64,8 @@ function pathsOf(directory) {
     state: join(base, "state.json"),
     runNow: join(base, "run-now"),
     history: join(base, "history.json"),
+    notices: join(base, "notices.json"),
+    managedProviders: join(base, "providers-managed.json"),
     control: join(base, "provider-control.json"),
     claims: join(base, "claims"),
     providers: join(directory, "providers.json"),
@@ -74,11 +73,14 @@ function pathsOf(directory) {
 }
 
 async function readJson(path, fallback) {
-  try {
-    return JSON.parse(await readFile(path, "utf8"));
-  } catch {
-    return fallback;
+  let raw;
+  try { raw = await readFile(path, "utf8"); }
+  catch (error) {
+    if (error?.code === "ENOENT") return fallback;
+    throw error;
   }
+  try { return JSON.parse(raw); }
+  catch { throw new Error(`invalid JSON in ${path}`); }
 }
 
 async function writeJsonAtomic(path, value, mode = 0o600) {
@@ -99,8 +101,7 @@ function runMagpie(args, timeoutMs = 30000, stdin) {
   return new Promise((resolve, reject) => {
     const child = execFile(MAGPIE_BIN, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
-        const detail = String(stderr || err.message || "").trim().split("\n")[0].slice(0, 200);
-        reject(new Error(`magpie ${args[0]} 失败: ${detail}`));
+        reject(new Error(`magpie ${args[0]} 失败（code=${err.code ?? "unknown"}）`));
         return;
       }
       resolve(String(stdout ?? ""));
@@ -147,110 +148,23 @@ function authHeaders(account) {
   };
 }
 
-const IDENT_RE = /^(?!(?:constructor|prototype|__proto__|tostring|valueof|hasownproperty|isprototypeof|propertyisenumerable)$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/i;
-function siteBase(account) {
-  let url;
-  try { url = new URL(String(account?.siteUrl)); } catch { throw new Error("invalid site URL"); }
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
-    throw new Error("invalid site URL");
-  }
-  return url.toString().replace(/\/+$/, "");
-}
-function endpointBase(value, label, allowHttpLoopback = false) {
-  let url;
-  try { url = new URL(String(value)); } catch { throw new Error(`invalid ${label}`); }
-  const loopback = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(url.hostname);
-  if ((url.protocol !== "https:" && !(allowHttpLoopback && url.protocol === "http:" && loopback))
-    || url.username || url.password || url.search || url.hash) throw new Error(`invalid ${label}`);
-  return url.toString().replace(/\/+$/, "");
-}
-function assertProviderId(value) {
-  if (!IDENT_RE.test(String(value ?? ""))) throw new Error("invalid provider id");
-  return String(value);
-}
-
-// ---------------------------------------------------------------------------
-// AnyRouter 式 WAF（阿里云 acw_sc__v2 JS 盾）：执行站点自己的内联挑战脚本，
-// 在隔离 VM 里捕获它设置的 Cookie，再带 Cookie 重试一次。
-// 适配自 MIT 许可的 opencode-anyrouter-auth（github:roiding/opencode-anyrouter-auth）。
-// ---------------------------------------------------------------------------
-const CHALLENGE_SCRIPT_LIMIT = 128 * 1024;
-const wafCookieCache = new Map();
-
 function isShieldChallenge(raw) {
   const text = String(raw ?? "");
-  return /var\s+arg1\s*=/.test(text) && /acw_sc__v2|acw_tc|cdn_sec_tc|<script/i.test(text);
+  return /var\s+arg1\s*=/.test(text) && /aliyun_waf|acw_tc|cdn_sec_tc|<script/i.test(text);
 }
 
-function solveWafChallenge(raw) {
-  const html = String(raw ?? "");
-  if (!html || html.length > CHALLENGE_SCRIPT_LIMIT * 2) return "";
-  const scripts = [...html.matchAll(/<script\b(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
-  for (const script of scripts) {
-    if (script.length > CHALLENGE_SCRIPT_LIMIT || !/\barg1\s*=/.test(script) || !/acw_sc__v2/.test(script)) continue;
-    let cookie = "";
-    const document = {
-      get cookie() { return cookie; },
-      set cookie(value) {
-        const hit = /(?:^|;\s*)acw_sc__v2=([^;]+)/i.exec(String(value));
-        if (hit && /^[A-Za-z0-9._~-]{1,512}$/.test(hit[1])) cookie = `acw_sc__v2=${hit[1]}`;
-      },
-      location: { reload() {} },
-      body: { appendChild() {} },
-      createElement() { return { style: {}, appendChild() {}, setAttribute() {}, remove() {} }; },
-    };
-    const window = { document, location: document.location, navigator: { userAgent: UA } };
-    const context = createContext({
-      document, window, self: window, top: window, parent: window,
-      location: document.location, navigator: window.navigator,
-      setTimeout() { return 0; }, clearTimeout() {},
-    });
-    try { runInContext(script, context, { timeout: 1000, displayErrors: false }); } catch { continue; }
-    if (cookie) return cookie;
-  }
-  return "";
-}
-
-// 站点请求统一入口：带账号自有代理（proxy 字段）；遇 JS 盾求解后带 Cookie
-// 重试一次；解出的 Cookie 按"站点+代理"缓存，避免每个接口都撞一次盾。
+// Remote challenge pages are untrusted executable code. Never eval them in the
+// plugin host; preserve the response so the UI can tell the site needs attention.
 async function siteJson(account, path, opts = {}) {
   const base = siteBase(account);
-  const key = `${base}|${account.proxy ?? ""}`;
-  const cached = wafCookieCache.get(key) ?? "";
-  const headers = { ...(opts.headers ?? {}) };
-  if (cached) headers.Cookie = cached;
-  const first = await httpJson(base + path, { ...opts, headers, proxy: account.proxy });
-  if (first.data !== null || !isShieldChallenge(first.raw)) return first;
-  const cookie = solveWafChallenge(first.raw);
-  if (!cookie) return first;
-  const merged = cached && !cached.includes(cookie) ? `${cached}; ${cookie}` : cached || cookie;
-  wafCookieCache.set(key, merged);
-  return httpJson(base + path, { ...opts, headers: { ...(opts.headers ?? {}), Cookie: merged }, proxy: account.proxy });
+  const response = await httpJson(base + path, { ...opts, proxy: account.proxy });
+  if (response.data === null && isShieldChallenge(response.raw)) response.text = "站点要求浏览器人机验证；为安全起见插件不会执行站点返回的脚本";
+  return response;
 }
 function claimPath(paths, providerId, today) {
   return join(paths.claims, `checkin-${assertProviderId(providerId)}-${today}`);
 }
 
-function validateConfig(cfg) {
-  const accounts = Array.isArray(cfg?.accounts) ? cfg.accounts : [];
-  const seen = new Set();
-  for (const account of accounts) {
-    const pid = assertProviderId(account?.providerId);
-    if (seen.has(pid)) throw new Error(`duplicate provider id: ${pid}`);
-    seen.add(pid);
-    siteBase(account);
-    if (account.proxy !== undefined && account.proxy !== null && account.proxy !== "") {
-      let proxyUrl;
-      try { proxyUrl = new URL(String(account.proxy)); } catch { throw new Error(`invalid proxy URL for ${pid}`); }
-      if (!/^https?:$/.test(proxyUrl.protocol) || !proxyUrl.hostname) throw new Error(`invalid proxy URL for ${pid}`);
-    }
-    if (cfg?.solver?.baseUrl) endpointBase(cfg.solver.baseUrl, "solver URL", true);
-    if (account.checkinTime !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(account.checkinTime))) {
-      throw new Error(`invalid checkin time for ${pid}`);
-    }
-  }
-  return accounts;
-}
 
 const TOKEN_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 function assertTokenId(value) {
@@ -264,11 +178,12 @@ function assertTokenId(value) {
 // ---------------------------------------------------------------------------
 async function fetchBalance(account) {
   const { status, data } = await siteJson(account, "/api/user/self", { headers: authHeaders(account) });
-  if (status < 200 || status >= 300 || data?.success !== true) throw new Error(`balance http ${status}: ${data?.message ?? "no json"}`);
+  if (status < 200 || status >= 300 || data?.success !== true) throw new Error(`balance http ${status}`);
   const quota = data.data?.quota;
   return {
+    id: data.data?.id ?? null,
     quota: typeof quota === "number" ? quota : null,
-    balance: typeof quota === "number" ? Math.round((quota / 500000) * 10000) / 10000 : null,
+    balance: typeof quota === "number" ? Math.round((quota / (account.quotaPerUsd ?? 500000)) * 10000) / 10000 : null,
     usedQuota: typeof data.data?.used_quota === "number" ? data.data.used_quota : null,
     group: data.data?.group ?? null,
   };
@@ -367,7 +282,7 @@ async function sitekeyOf(account) {
 // ---------------------------------------------------------------------------
 function rewardOf(data) {
   const d = data?.data ?? {};
-  for (const v of [d.quota_awarded, d.checkin_reward]) {
+  for (const v of [d.quota_awarded, d.checkin_reward, d.bonus_awarded]) {
     if (typeof v === "number" && v > 0) return v;
   }
   return null;
@@ -381,7 +296,8 @@ function outcomeOf(outcome, code, message, rewardQuota = null) {
 
 // 失败分类：先按状态码，再按「余额过高」这一种门槛措辞。
 // 「余额不足」是另一回事，不能当等待；上游原文一概不带出去。
-function classifyFailure(status, message, data) {
+function classifyFailure(status, message, data, responseText = "") {
+  if (/浏览器验证|不会执行站点返回的脚本/.test(String(responseText))) return outcomeOf("captcha", "verify", "站点要求浏览器验证，请到站点手动完成");
   if (status === 401) return outcomeOf("error", "login", "登录凭据失效，需要重新登录站点");
   if (status === 403) return outcomeOf("captcha", "verify", "站点要求人机验证，请到站点手动签到");
   if (status === 429) return outcomeOf("error", "rate", "站点限流，稍后再试");
@@ -403,9 +319,10 @@ async function checkin(account, solver, today, opts = {}) {
   // Fail closed: only a successful, explicit not-checked state permits a POST.
   let statusData = null;
   try {
-    const { status, data } = await siteJson(account, `/api/user/checkin?month=${month}`, { headers: authHeaders(account) });
+    const response = await siteJson(account, `/api/user/checkin?month=${month}`, { headers: authHeaders(account) });
+    const { status, data } = response;
     if (status < 200 || status >= 300 || data?.success !== true) {
-      return classifyFailure(status, data?.message, data);
+      return classifyFailure(status, data?.message, data, response.text);
     }
     statusData = data.data;
   } catch {
@@ -479,7 +396,7 @@ async function checkin(account, solver, today, opts = {}) {
     }
   }
 
-  return classifyFailure(res.status, message, res.data);
+  return classifyFailure(res.status, message, res.data, res.text);
 }
 
 // 拿到确定结果才算跑完：这些结局当天不再重试。
@@ -493,17 +410,23 @@ const DEFINITIVE = new Set(["success", "already", "inactive"]);
 async function listTokens(account) {
   const base = siteBase(account);
   const all = [];
+  const seen = new Set();
   for (let page = 0; page < 50; page++) {
     const { status, data } = await siteJson(account, `/api/token/?p=${page}&size=100`, {
       headers: authHeaders(account),
     });
-    if (status < 200 || status >= 300 || data?.success !== true) throw new Error(`token list http ${status}: ${data?.message ?? "no json"}`);
-    const items = data.data?.items ?? data.data ?? [];
-    if (!Array.isArray(items) || !items.length) break;
+    if (status < 200 || status >= 300 || data?.success !== true) throw new Error(`token list http ${status}`);
+    const items = data.data?.items ?? data.data;
+    if (!Array.isArray(items)) throw new Error("incomplete token list");
+    for (const item of items) {
+      const id = assertTokenId(item?.id);
+      if (seen.has(id) || !Number.isFinite(item?.status)) throw new Error("invalid token list");
+      seen.add(id);
+    }
     all.push(...items);
-    if (items.length < 100) break;
+    if (items.length < 100) return all;
   }
-  return all;
+  throw new Error("token list truncated");
 }
 
 async function revealKeys(account, ids) {
@@ -519,7 +442,11 @@ async function revealKeys(account, ids) {
     });
     const map = data?.data?.keys ?? data?.data;
     if (status >= 200 && status < 300 && data?.success === true && map && typeof map === "object") {
-      for (const [id, key] of Object.entries(map)) if (typeof key === "string") out.set(String(id), key);
+      const wanted = new Set(safeIds.map(String));
+      for (const [id, key] of Object.entries(map)) {
+        if (!wanted.has(id)) throw new Error("unexpected token id in reveal response");
+        if (typeof key === "string" && /^[A-Za-z0-9_-]{8,512}$/.test(key)) out.set(String(id), key);
+      }
     }
   } catch { /* 回退逐个 */ }
   for (const id of safeIds) {
@@ -538,52 +465,51 @@ async function revealKeys(account, ids) {
   return out;
 }
 
-const normalizeKey = (k) => (typeof k === "string" ? (k.startsWith("sk-") ? k : `sk-${k}`) : k);
+const normalizeKey = (k) => (typeof k === "string" && /^[A-Za-z0-9_-]{8,512}$/.test(k) && !/^nap_/i.test(k) ? (k.startsWith("sk-") ? k : `sk-${k}`) : null);
 
-async function syncKey(account, paths, cfg) {
-  if (cfg?.enabled === false || cfg?.dryRun || account.enabled === false) return { action: "disabled-config" };
-  const providerId = assertProviderId(account.providerId);
-  const tokens = await listTokens(account);
-  const enabled = tokens.filter((t) => t.status === 1);
-  const result = { tokenCount: tokens.length, enabledCount: enabled.length, action: "none", message: "" };
-
-  const providersDoc = await readJson(paths.providers, null);
-  const provider = findProvider(providersDoc, providerId);
-  if (!provider) {
-    result.action = "warn";
-    result.message = `providers.json 里没有 ${providerId}`;
-    return result;
-  }
-  const currentKey = normalizeKey(provider.key ?? "");
-  const keys = await revealKeys(account, enabled.map((t) => t.id));
-  const enabledKeys = [...keys.values()].map(normalizeKey);
-
-  if (currentKey && enabledKeys.includes(currentKey)) {
-    result.message = "当前 key 仍有效";
-    return result;
-  }
-  if (!(enabled.length === 1 && enabledKeys.length === 1)) {
-    result.action = "warn";
-    result.message = `当前 key 不在上游启用列表，且启用 token 数为 ${enabled.length}，不自动更改`;
-    return result;
-  }
-
-  const newKey = enabledKeys[0];
-  if (cfg?.dryRun) {
-    result.action = "dry-run";
-    result.message = `会同步 key …${newKey.slice(-4)}`;
-    return result;
-  }
-
-  // Native CLI owns locking and merge. Never overwrite providers.json.
-  await runMagpie(["provider", "key", providerId, "-"], 30000, newKey);
+async function setProviderKey(providerId, key) {
+  providerId = assertProviderId(providerId);
+  const normalized = normalizeKey(key);
+  if (!normalized) throw new Error("invalid inference API key");
+  await runMagpie(["provider", "key", providerId, "-"], 30000, normalized);
   const liveKeys = (await runMagpie(["provider", "keys", providerId], 30000))
     .split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map(normalizeKey);
-  if (!liveKeys.includes(newKey)) throw new Error("key readback mismatch");
+  if (!liveKeys.includes(normalized)) throw new Error("key readback mismatch");
+}
 
+async function syncKey(account, paths, cfg) {
+  if (cfg?.enabled === false || cfg?.dryRun || account.enabled === false || account.routeEnabled === false) return { action: "disabled-config" };
+  const providerId = assertProviderId(account.providerId);
+  const result = { action: "none", message: "" };
+  const provider = findProvider(await readJson(paths.providers, null), providerId);
+  if (!provider) return { action: "warn", message: `providers.json 里没有 ${providerId}` };
+  assertBinding(provider, account);
+  const identity = await fetchBalance(account);
+  if (String(identity.id) !== String(account.userId)) throw new Error("account identity mismatch");
+  const currentKey = normalizeKey(provider.key ?? "");
+  let newKey = normalizeKey(account.apiKey);
+  let enabledCount = 0;
+  if (!newKey) {
+    const tokens = await listTokens(account);
+    const enabled = tokens.filter((t) => t.status === 1);
+    enabledCount = enabled.length;
+    const selected = account.tokenId !== undefined ? enabled.filter((t) => String(t.id) === String(account.tokenId)) : enabled;
+    if (account.tokenId !== undefined && selected.length !== 1) return { action: "warn", message: "指定的 token 不存在或未启用" };
+    const keys = await revealKeys(account, selected.map((t) => t.id));
+    const enabledKeys = [...keys.values()].map(normalizeKey).filter(Boolean);
+    if (account.tokenId === undefined && currentKey && enabledKeys.includes(currentKey)) {
+      return { action: "none", message: "当前 key 仍有效", enabledCount };
+    }
+    if (selected.length === 1 && keys.size === 1) newKey = normalizeKey(keys.get(String(selected[0].id)));
+  }
+  if (!newKey || newKey === normalizeKey(account.accessToken)) {
+    return { action: "warn", message: `无法安全确定推理 API key（启用 token 数 ${enabledCount}）`, enabledCount };
+  }
+  if (currentKey === newKey) return { action: "none", message: "当前 key 与指定 key 一致", enabledCount };
+  await setProviderKey(providerId, newKey);
   result.action = "updated";
-  result.message = `key 已同步（上游唯一启用 token …${newKey.slice(-4)}）`;
-  return result;
+  result.message = "推理 API key 已同步";
+  return { ...result, enabledCount };
 }
 
 // ---------------------------------------------------------------------------
@@ -598,48 +524,17 @@ const TEMP_QUOTA_MIN_USD = 0.5;
 const QUOTA_PER_USD = 500000;
 let lastTempQuotaPoll = 0;
 let tempQuotaRunning = false;
-const pendingCommandsApplied = new Set();
 
 async function fetchTempQuota(account, month) {
   const { status, data } = await siteJson(account, `/api/user/checkin?month=${month}`, {
     headers: authHeaders(account),
   });
   if (status < 200 || status >= 300 || data?.success !== true) throw new Error(`checkin status http ${status}`);
-  return summarizeGrants(data.data?.grants);
-}
-
-function summarizeGrants(grants, now = Date.now()) {
-  if (!grants) {
-    throw new Error("invalid grants available");
-  }
-  const records = (grants.records ?? []).map((r) => ({
-    ...r,
-    available: Number.isFinite(r?.available) ? r.available : r?.quota,
-  }));
-  const aggregate = Number.isFinite(grants.available) ? grants.available : grants.quota;
-  if (!Number.isFinite(aggregate) || aggregate < 0) throw new Error("invalid grants available");
-  if (aggregate > 0 && (!records.length)) {
-    throw new Error("invalid grants records: availability unknown");
-  }
-  if (records.some((r) => !Number.isFinite(r?.available) || r.available < 0
-    || (r.available > 0 && (!Number.isFinite(r.expires_at) || r.expires_at <= 0)))) {
-    throw new Error("invalid grant record");
-  }
-  const live = records.filter((r) => r.available > 0 && r.expires_at * 1000 > now)
-    .sort((a, b) => a.expires_at - b.expires_at);
-  // The aggregate may still include expired grants. Never attach its whole amount
-  // to the first expiry: later grants remain usable after that deadline.
-  const total = live.reduce((sum, r) => sum + r.available, 0);
-  const available = Math.min(aggregate, total);
-  const firstExpiry = live[0]?.expires_at;
-  const expiringAvailable = Math.min(available, live.filter((r) => r.expires_at === firstExpiry)
-    .reduce((sum, r) => sum + r.available, 0));
-  return {
-    available,
-    expiringAvailable,
-    expiresAt: available > 0 ? new Date(firstExpiry * 1000).toISOString() : null,
-    hasGrants: true,
-  };
+  const payload = data.data ?? {};
+  if (payload.grants !== undefined) return summarizeGrants(payload.grants);
+  const bonus = summarizeBonus(payload);
+  if (bonus) return bonus;
+  throw new Error("unsupported temporary quota schema");
 }
 
 function parseProviderState(text, pid) {
@@ -653,16 +548,33 @@ function parseProviderState(text, pid) {
   return { off: /○\s+switched off\b/.test(rows[0]) };
 }
 
-async function liveProvider(pid) {
-  // `provider <id>` omits the off flag and may query upstream balance.
+async function liveProvider(pid, account, paths) {
+  const provider = findProvider(await readJson(paths.providers, null), pid);
+  if (!provider) throw new Error("managed provider is absent");
+  assertBinding(provider, account);
   // The list prints the daemon's live switch, without probing the vendor.
-  return parseProviderState(await runMagpie(["providers"]), pid);
+  return { ...parseProviderState(await runMagpie(["providers"]), pid), provider };
 }
 
-async function applyTempQuota(account, available, state, paths, cfg) {
-  if (cfg?.enabled === false || cfg?.dryRun || account.enabled === false) return "disabled-config";
+async function adoptCreatedTempProvider(account, paths) {
+  if (account.routeEnabled === undefined) throw new Error("temporary-quota control requires explicit route management");
+  const provider = await liveProvider(account.providerId, account, paths);
+  if (!provider.off) throw new Error("new temporary-quota provider must start off");
+  let control;
+  try { control = JSON.parse(await readFile(paths.control, "utf8")); }
+  catch (error) { if (error.code !== "ENOENT") throw new Error("provider control journal unreadable"); control = { managed: {}, manualOn: {}, pending: {} }; }
+  control.managed ??= {};
+  control.manualOn ??= {};
+  control.pending ??= {};
+  delete control.manualOn[account.providerId];
+  control.managed[account.providerId] = true;
+  await writeJsonAtomic(paths.control, control);
+}
+
+async function applyTempQuota(account, available, state, paths, cfg, options = {}) {
+  if (cfg?.enabled === false || cfg?.dryRun || account.enabled === false || account.routeEnabled !== true) return "disabled-config";
   const pid = assertProviderId(account.providerId);
-  const provider = await liveProvider(pid);
+  const provider = await liveProvider(pid, account, paths);
   // A separate journal is committed before CLI writes. State snapshots are not
   // ownership evidence: they can lag, fail to save, or be replaced by another pass.
   let control;
@@ -680,7 +592,7 @@ async function applyTempQuota(account, available, state, paths, cfg) {
   const map = (value) => value && typeof value === "object" && !Array.isArray(value);
   if (![control.managed, control.manualOn, control.pending].every(map)
     || [...Object.values(control.managed), ...Object.values(control.manualOn)].some((value) => value !== true)
-    || Object.values(control.pending).some((value) => !map(value) || typeof value.off !== "boolean")) {
+    || Object.values(control.pending).some((value) => !map(value) || typeof value.off !== "boolean" || typeof value.fromOff !== "boolean" || value.off === value.fromOff)) {
     throw new Error("invalid provider control journal");
   }
   const save = async () => {
@@ -691,15 +603,19 @@ async function applyTempQuota(account, available, state, paths, cfg) {
   const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const pending = has(control.pending, pid) ? control.pending[pid] : null;
   if (pending) {
-    const pendingKey = `${pid}:${pending.token ?? ""}`;
-    if (!pendingCommandsApplied.has(pendingKey)) return "pending-unknown";
     if (provider.off === pending.off) {
       if (pending.off) control.managed[pid] = true;
       else delete control.managed[pid];
+      delete control.pending[pid];
+      await save();
+    } else if (provider.off === pending.fromOff) {
+      // The CLI did not change the state (or the process stopped before it ran).
+      // Clear the journal and let this pass retry the desired transition.
+      delete control.pending[pid];
+      await save();
+    } else {
+      return "pending-unknown";
     }
-    delete control.pending[pid];
-    pendingCommandsApplied.delete(pendingKey);
-    await save();
   }
   if (!provider.off && has(control.managed, pid)) {
     control.manualOn[pid] = true;
@@ -711,20 +627,39 @@ async function applyTempQuota(account, available, state, paths, cfg) {
     delete control.manualOn[pid];
     await save();
   }
-  const shouldOff = !(available > 0);
+  const shouldOff = options.forceOn === true ? false : !(available > 0);
   const change = shouldOff ? !provider.off : provider.off && has(control.managed, pid);
   if (!change) return provider.off ? (has(control.managed, pid) ? "already-off" : "off-manual") : "already-on";
 
-  control.pending[pid] = { off: shouldOff, at: new Date().toISOString(), token: randomUUID() };
+  control.pending[pid] = { fromOff: provider.off, off: shouldOff, at: new Date().toISOString() };
   await save(); // If this fails, no provider command is sent.
   await runMagpie(["provider", shouldOff ? "off" : "on", pid]);
-  pendingCommandsApplied.add(`${pid}:${control.pending[pid].token}`);
-  if ((await liveProvider(pid)).off !== shouldOff) throw new Error("provider readback mismatch");
+  if ((await liveProvider(pid, account, paths)).off !== shouldOff) throw new Error("provider readback mismatch");
   if (shouldOff) control.managed[pid] = true;
   else delete control.managed[pid];
   delete control.pending[pid];
   await save();
   return shouldOff ? "disabled" : "enabled";
+}
+
+async function releaseTempQuotaProviderLocked(paths, providerId) {
+  providerId = assertProviderId(providerId);
+  const cfg = await readJson(paths.accounts, null);
+  if (!cfg) return "disabled-config";
+  validateConfig(cfg);
+  const account = cfg.accounts.find(a => a.providerId === providerId);
+  if (!account || cfg.enabled === false || cfg.dryRun || account.enabled === false || account.routeEnabled !== true) return "disabled-config";
+  if (account.tempQuota === true) return "still-managed";
+  let control;
+  try { control = JSON.parse(await readFile(paths.control, "utf8")); }
+  catch (error) { if (error.code === "ENOENT") return "not-managed"; throw new Error("provider control journal unreadable"); }
+  if (!control?.managed?.[providerId] && !control?.pending?.[providerId]) return "not-managed";
+  const state = (await readJson(paths.state, { accounts: {} })) ?? { accounts: {} };
+  return applyTempQuota(account, 0, state, paths, cfg, { forceOn: true });
+}
+
+async function releaseTempQuotaProvider(paths, providerId) {
+  return withSchedulerLease(paths, () => releaseTempQuotaProviderLocked(paths, providerId));
 }
 
 async function pollTempQuota(paths) {
@@ -735,7 +670,7 @@ async function pollTempQuotaLocked(paths) {
   if (tempQuotaRunning || running) return;
   const cfg = await readJson(paths.accounts, null);
   validateConfig(cfg);
-  const accounts = (cfg?.accounts ?? []).filter((a) => a.enabled !== false && a.tempQuota === true);
+  const accounts = (cfg?.accounts ?? []).filter((a) => a.enabled !== false && a.tempQuota === true && a.routeEnabled === true);
   if (!accounts.length || cfg.enabled === false || cfg.dryRun) return;
   tempQuotaRunning = true;
   try {
@@ -743,7 +678,6 @@ async function pollTempQuotaLocked(paths) {
     const month = todayIn(timeZone).slice(0, 7);
     const state = (await readJson(paths.state, null)) ?? { accounts: {} };
     state.accounts ??= {};
-    let anyError = false;
     for (const account of accounts) {
       const pid = account.providerId;
       const prev = state.accounts[pid]?.tempQuota;
@@ -766,6 +700,7 @@ async function pollTempQuotaLocked(paths) {
             quotaPerUsd,
             expiresAt: tq.expiresAt,
             hasGrants: tq.hasGrants,
+            source: tq.source,
             minUsd,
             belowThreshold: effective === 0 && tq.available > 0,
             checkedAt: new Date().toISOString(),
@@ -774,12 +709,17 @@ async function pollTempQuotaLocked(paths) {
         };
         log(`${account.name}: 临时额度=${tq.available} 到期=${tq.expiresAt ?? "-"} 动作=${action}`);
       } catch (e) {
-        anyError = true;
+        let action = "error";
+        const knownExpired = prev?.expiresAt && Date.parse(prev.expiresAt) <= Date.now() && (prev.availableUsd ?? 0) > 0;
+        if (knownExpired && account.routeEnabled === true) {
+          try { action = await applyTempQuota(account, 0, state, paths, cfg); }
+          catch { action = "error"; }
+        }
         state.accounts[pid] = {
           ...(state.accounts[pid] ?? { name: account.name, providerId: pid }),
-          tempQuota: { ...(prev ?? {}), lastErrorAt: new Date().toISOString(), action: "error", error: e.message },
+          tempQuota: { ...(prev ?? {}), lastErrorAt: new Date().toISOString(), action, error: e.message, stale: true },
         };
-        log(`${account.name}: 临时额度查询失败 ${e.message}（不改调度）`);
+        log(`${account.name}: 临时额度查询失败 ${e.message}${knownExpired ? `（上次确认额度已过期，额度开关=${action}）` : "（保留当前调度状态）"}`);
       }
       await writeJsonAtomic(paths.state, state);
     }
@@ -848,8 +788,7 @@ async function manualCheckin(paths, providerId) {
   if (cfg.dryRun) return { ...outcomeOf("error", "dry-run", "dry-run 开着，只计划不执行"), providerId, name: account.name };
   if (account.enabled === false) return { ...outcomeOf("error", "disabled", "站点在配置里是停用的"), providerId, name: account.name };
   if (account.checkinEnabled === false) return { ...outcomeOf("error", "disabled", "该站的签到开关是关的"), providerId, name: account.name };
-  const timeZone = cfg.schedule?.timeZone || "Asia/Shanghai";
-  const today = todayIn(timeZone);
+  const today = accountDay(account, cfg);
   let state = (await readJson(paths.state, null)) ?? { accounts: {} };
   state.accounts ??= {};
   const prev = state.accounts[providerId] ?? {};
@@ -914,7 +853,7 @@ async function refreshOneLocked(paths, providerId) {
   const account = (cfg?.accounts ?? []).find((a) => a?.providerId === providerId);
   if (!account) return outcomeOf("error", "unknown-site", `配置里没有 ${providerId}`);
   let today;
-  try { today = todayIn(cfg?.schedule?.timeZone || "Asia/Shanghai"); } catch { today = todayIn("Asia/Shanghai"); }
+  try { today = accountDay(account, cfg); } catch { today = todayIn("Asia/Shanghai"); }
   const r = await checkin(account, cfg.solver, today, { readOnly: true })
     .catch((e) => outcomeOf("error", "network", e.message));
   const state = (await readJson(paths.state, null)) ?? { accounts: {} };
@@ -959,6 +898,7 @@ async function runOnceLocked(paths, reason) {
 
     for (const account of cfg.accounts) {
       if (account.enabled === false) continue;
+      const today = accountDay(account, cfg);
       const entry = { ...(state.accounts[account.providerId] ?? {}), name: account.name, providerId: account.providerId, at: new Date().toISOString() };
       if (state.accounts[account.providerId]?.tempQuota) {
         entry.tempQuota = state.accounts[account.providerId].tempQuota;
@@ -1028,6 +968,7 @@ async function pollAccountCheckinsLocked(paths) {
   accountCheckinRunning = true;
   try {
     for (const account of accounts) {
+      const today = accountDay(account, cfg);
       const [hh, mm] = String(account.checkinTime).split(":").map(Number);
       if (nowMin < hh * 60 + mm) continue;
       const claim = claimPath(paths, account.providerId, today);
@@ -1106,7 +1047,8 @@ async function releaseLease(lease) {
     if (lock.token === lease.token) {
       const released = `${lease.dir}.released-${randomUUID()}`;
       await rename(lease.dir, released);
-      await rmdir(released).catch(() => {});
+      await unlink(join(released, "owner.json"));
+      await rmdir(released);
     }
   } catch { /* already reclaimed or removed */ }
   await lease.close().catch(() => {});
@@ -1124,6 +1066,94 @@ async function withSchedulerLease(paths, operation) {
 }
 
 let ticking = false;
+let lastProviderEnsurePoll = 0;
+let lastNoticePoll = 0;
+
+function hubOf(paths) {
+  return createHub({ ...__test, paths });
+}
+
+function createTools(hub, paths) {
+  const empty = { type: "object", properties: {}, additionalProperties: false };
+  const string = { type: "string" };
+  const bool = { type: "boolean" };
+  const siteProperties = {
+    providerId: string, name: string, siteUrl: string, userId: string, accessToken: string,
+    apiKey: string, enabled: bool, checkinEnabled: bool, routeEnabled: bool, noticeEnabled: bool,
+    checkinTime: string, checkinTimeZone: string, tempQuota: bool, tempQuotaMinUsd: { type: "number" },
+    quotaPerUsd: { type: "number" }, proxy: string, tokenId: string,
+  };
+  const patchProperties = Object.fromEntries(Object.entries(siteProperties).filter(([key]) => !["providerId", "siteUrl", "userId"].includes(key)));
+  return {
+    newapi_sites: {
+      description: "列出脱敏的 NewAPI 站点、签到、余额、临时额度与独立路由 provider 状态；绝不返回 accessToken 或 API key。",
+      args: empty,
+      execute: async () => await hub.list(),
+    },
+    newapi_site_add: {
+      description: "添加一个 NewAPI 站点并立即按安全策略计划/接入它自己的原生 provider。一个站点一个 providerId；不会创建站点 token。accessToken 是管理令牌，apiKey 可选且必须是推理 API key。",
+      args: { type: "object", properties: { ...siteProperties, expectedRevision: string }, required: ["providerId", "siteUrl", "userId", "accessToken"], additionalProperties: false },
+      execute: async input => {
+        const { expectedRevision, ...site } = input;
+        const saved = await hub.add(site, expectedRevision);
+        const provider = await hub.ensure(site.providerId, true);
+        return { sites: saved.sites, provider };
+      },
+    },
+    newapi_site_update: {
+      description: "更新站点的凭据、签到/路由/额度开关或代理；providerId/siteUrl/userId 不可原地改绑。返回值会脱敏。",
+      args: { type: "object", properties: { providerId: string, patch: { type: "object", properties: patchProperties, additionalProperties: false }, expectedRevision: string }, required: ["providerId", "patch"], additionalProperties: false },
+      execute: async input => {
+        const saved = await hub.update(input.providerId, input.patch, input.expectedRevision);
+        if (input.patch.tempQuota === false) await releaseTempQuotaProvider(paths, input.providerId);
+        const relevant = Object.keys(input.patch).some(key => ["accessToken", "apiKey", "tokenId", "routeEnabled", "tempQuota"].includes(key));
+        const provider = relevant ? await hub.ensure(input.providerId, true) : { providerId: input.providerId, action: "saved" };
+        return { sites: saved.sites, provider };
+      },
+    },
+    newapi_site_remove: {
+      description: "从站点管理表注销一个站点；必须显式 confirm=true。不会删除原生 provider、key、路由组、签到 claim 或历史。",
+      args: { type: "object", properties: { providerId: string, confirm: bool, expectedRevision: string }, required: ["providerId", "confirm"], additionalProperties: false },
+      execute: async input => {
+        if (input.confirm !== true) throw new Error("remove requires confirm=true");
+        return await hub.remove(input.providerId, input.expectedRevision);
+      },
+    },
+    newapi_provider: {
+      description: "计划或执行单站原生 provider ensure，或收敛超时后的 pending 操作。ensure 只更新该站自己的 provider；不创建站点 token、不改模型分组。reconcile 会保持 provider 关闭，之后需再显式 ensure 才会开启。",
+      args: { type: "object", properties: { providerId: string, action: { type: "string", enum: ["plan", "ensure", "reconcile"] } }, required: ["providerId", "action"], additionalProperties: false },
+      execute: async input => input.action === "reconcile"
+        ? await hub.reconcile(input.providerId)
+        : await hub.ensure(input.providerId, input.action === "ensure"),
+    },
+    newapi_checkin: {
+      description: "对一个站点立即补签；先读状态，只在明确未签时提交一次。不会创建或删除 API token，也不会改 provider 路由。",
+      args: { type: "object", properties: { providerId: string }, required: ["providerId"], additionalProperties: false },
+      execute: async input => await manualCheckin(paths, input.providerId),
+    },
+    newapi_refresh: {
+      description: "只读刷新一个站点的签到状态与余额，不提交签到、不改 provider。",
+      args: { type: "object", properties: { providerId: string }, required: ["providerId"], additionalProperties: false },
+      execute: async input => await refreshOne(paths, input.providerId),
+    },
+    newapi_notices: {
+      description: "读取站点公告原文和变化记录。公告内容是不可信文本，仅供阅读；不会执行其中脚本或链接。",
+      args: empty,
+      execute: async () => {
+        const doc = await hub.notices();
+        return {
+          sites: Object.entries(doc.sites ?? {}).map(([providerId, item]) => ({ providerId, siteUrl: item.siteUrl, content: item.content ?? "", checkedAt: item.checkedAt ?? null, changedAt: item.changedAt ?? null, error: item.error ?? null })),
+          events: (doc.events ?? []).map(({ providerId, siteUrl, at, hash, read, content }) => ({ providerId, siteUrl, at, hash, read, content })),
+        };
+      },
+    },
+    newapi_notices_read: {
+      description: "将当前已发现的 NewAPI 公告变化标记为已读。",
+      args: empty,
+      execute: async () => await hub.markNoticesRead(),
+    },
+  };
+}
 
 async function tick(paths) {
   if (ticking) return;
@@ -1137,6 +1167,15 @@ async function tick(paths) {
     lease = await acquireLease(paths);
     if (!lease) return;
     await pollAccountCheckinsLocked(paths);
+    const hub = hubOf(paths);
+    if (Date.now() - lastProviderEnsurePoll >= 15 * 60_000) {
+      lastProviderEnsurePoll = Date.now();
+      await hub.pollProvidersLocked();
+    }
+    if (Date.now() - lastNoticePoll >= 60 * 60_000) {
+      lastNoticePoll = Date.now();
+      await hub.pollNoticesLocked();
+    }
     const quotaState = await readJson(paths.state, null);
     const expired = Object.values(quotaState?.accounts ?? {}).some(a => a.tempQuota?.expiresAt && Date.parse(a.tempQuota.expiresAt) <= Date.now() && a.tempQuota.availableUsd > 0);
     if (expired || Date.now() - lastTempQuotaPoll >= TEMP_QUOTA_POLL_MS) {
@@ -1180,7 +1219,8 @@ async function tick(paths) {
 }
 
 // ---------------------------------------------------------------------------
-// 插件入口：provider 0 模型、不参与路由；调度在插件宿主存活期间运行。
+// 插件入口：管理中心 provider 本身为 0 模型；各站点用独立原生 custom provider 路由。
+// 调度在插件宿主存活期间运行。
 // ---------------------------------------------------------------------------
 let timer = null;
 
@@ -1189,6 +1229,7 @@ async function server(input) {
     ? input.directory
     : join(process.env.HOME ?? "/root", ".config", "magpie");
   const paths = pathsOf(directory);
+  const hub = hubOf(paths);
   if (!timer) {
     timer = setInterval(() => { tick(paths); }, 60_000);
     timer.unref?.();
@@ -1198,7 +1239,7 @@ async function server(input) {
   return {
     config: async (cfg) => {
       cfg.provider ??= {};
-      cfg.provider[PROVIDER] ??= { name: "New API 签到", npm: "@ai-sdk/openai-compatible", api: "", models: {} };
+      cfg.provider[PROVIDER] ??= { name: "NewAPI 站点管理", npm: "@ai-sdk/openai-compatible", api: "", models: {} };
     },
     auth: {
       provider: PROVIDER,
@@ -1214,28 +1255,29 @@ async function server(input) {
       usage: async () => {
         try {
           const [state, cfg] = await Promise.all([readJson(paths.state, null), readJson(paths.accounts, null)]);
-          const zone = typeof cfg?.schedule?.timeZone === "string" && cfg.schedule.timeZone ? cfg.schedule.timeZone : "Asia/Shanghai";
-          let today;
-          try { today = todayIn(zone); } catch { today = todayIn("Asia/Shanghai"); }
           const accounts = (cfg?.accounts ?? []).filter((a) => a && a.enabled !== false);
           const label = { success: "已签", already: "今日已签", inactive: "站点无签到", pending: "未签", waiting: "等待余额下降", captcha: "需要人机验证", error: "失败" };
-          const money = (q) => (typeof q === "number" ? `$${(q / 500000).toFixed(2)}` : null);
-          let done = 0, reward = 0, failed = 0;
+          const money = (usd) => (typeof usd === "number" ? `$${usd.toFixed(2)}` : null);
+          let done = 0, rewardUsd = 0, failed = 0;
           const windows = accounts.map((a) => {
             const e = state?.accounts?.[a.providerId] ?? {};
             const c = e.checkin ?? {};
+            let today;
+            try { today = accountDay(a, cfg); } catch { today = todayIn("Asia/Shanghai"); }
             const fresh = e.checkinAttempts?.date === today;
             const outcome = fresh ? (c.outcome ?? "pending") : "pending";
             if (fresh && DEFINITIVE.has(c.outcome)) done++;
             if (fresh && (c.outcome === "error" || c.outcome === "captcha")) failed++;
-            if (fresh && typeof c.rewardQuota === "number") reward += c.rewardQuota;
+            const quotaPerUsd = Number.isFinite(a.quotaPerUsd) && a.quotaPerUsd > 0 ? a.quotaPerUsd : QUOTA_PER_USD;
+            if (fresh && typeof c.rewardQuota === "number") rewardUsd += c.rewardQuota / quotaPerUsd;
             const parts = [label[outcome] ?? outcome];
-            const got = fresh ? money(c.rewardQuota) : null;
+            const got = fresh && typeof c.rewardQuota === "number" ? money(c.rewardQuota / quotaPerUsd) : null;
             if (got) parts.push(`奖励 ${got}`);
             if (typeof e.balance?.balance === "number") parts.push(`余额 $${e.balance.balance.toFixed(2)}`);
             return { name: a.name || a.providerId, display: parts.join(" · "), aside: false };
           });
-          const bits = [`${today} 已签 ${done}/${accounts.length}`, `奖励 ${money(reward) ?? "$0.00"}`];
+          const summaryDay = todayIn(cfg?.schedule?.timeZone || "Asia/Shanghai");
+          const bits = [`${summaryDay} 已签 ${done}/${accounts.length}`, `奖励 ${money(rewardUsd) ?? "$0.00"}`];
           if (failed) bits.push(`待处理 ${failed}`);
           if (cfg?.dryRun) bits.push("dry-run（只计划不执行）");
           if (typeof state?.lastRunAt === "string") bits.push(`上次运行 ${state.lastRunAt.replace("T", " ").slice(0, 16)}Z`);
@@ -1249,11 +1291,16 @@ async function server(input) {
       id: PROVIDER,
       models: async () => ({}),
     },
+    tool: {
+      ...createTools(hub, paths),
+    },
   };
 }
 
 export default { id: PROVIDER, server };
 export const __test = {
+  accountDay, rewardOf, validateConfig, solveWafChallenge, releaseLease, readJson,
+  writeJsonAtomic, runMagpie, siteJson, fetchBalance, listTokens, revealKeys, findProvider, syncKey, setProviderKey, adoptCreatedTempProvider, liveProvider, hubOf, createTools,
   fetchTempQuota,
   checkin,
   manualCheckin,
@@ -1263,6 +1310,8 @@ export const __test = {
   outcomeOf,
   recordCheckin,
   applyTempQuota,
+  releaseTempQuotaProvider,
+  releaseTempQuotaProviderLocked,
   parseProviderState,
   tick,
   acquireLease,

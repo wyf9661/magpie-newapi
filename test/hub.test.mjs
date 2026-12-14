@@ -1,0 +1,244 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createHub } from '../hub.mjs';
+import { __test as api } from '../index.mjs';
+
+const sample = { providerId: 'sample', name: 'Sample', siteUrl: 'https://site.example', userId: '419', accessToken: 'fixture-management-token', routeEnabled: true };
+async function fixture(t, extra = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'newapi-hub-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const paths = api.pathsOf(dir);
+  await api.writeJsonAtomic(paths.accounts, { accounts: [sample], ...extra });
+  await api.writeJsonAtomic(paths.providers, { providers: [] });
+  return { paths, hub: createHub({ ...api, paths }) };
+}
+
+function boundProvider(key = 'fixture-inference-key') {
+  return { id: 'sample', name: 'Sample', chat: 'https://site.example/v1', responses: 'https://site.example/v1', balanceURL: 'https://site.example/api/usage/token', headers: { 'New-Api-User': '419' }, key };
+}
+
+test('site CRUD is locked, revision checked and never returns secrets', async t => {
+  const { hub } = await fixture(t);
+  let result = await hub.list();
+  assert.equal(result.sites.length, 1);
+  assert.ok(!JSON.stringify(result).includes(sample.accessToken));
+  const updated = await hub.update('sample', { checkinEnabled: false }, result.revision);
+  assert.equal(updated.sites[0].checkinEnabled, false);
+  await assert.rejects(() => hub.update('sample', { checkinEnabled: true }, result.revision), /revision/);
+  await assert.rejects(() => hub.update('sample', { siteUrl: 'https://other.example' }, updated.revision), /rebind/);
+});
+
+test('first add works with empty config; duplicate ids and bad json fail closed', async t => {
+  const { paths, hub } = await fixture(t, { accounts: [] });
+  const added = await hub.add(sample);
+  assert.equal(added.sites[0].providerId, 'sample');
+  assert.equal(added.sites[0].routeEnabled, true);
+  await assert.rejects(() => hub.add(sample), /duplicate/);
+  await assert.rejects(() => hub.add({ ...sample, providerId: 'not_magpie_id' }), /provider id/);
+  await writeFile(paths.accounts, '{bad');
+  await assert.rejects(() => hub.add({ ...sample, providerId: 'second' }));
+  assert.equal(await readFile(paths.accounts, 'utf8'), '{bad');
+});
+
+test('provider plan never treats a management token as a model API key', async t => {
+  const { paths } = await fixture(t);
+  const calls = [];
+  const hub = createHub({ ...api, paths, runMagpie: async (...args) => { calls.push(args); }, fetchBalance: async () => ({ id: '419' }), listTokens: async () => [{ id: 1, status: 1 }], revealKeys: async () => new Map([['1', 'fixture-inference-key']]) });
+  const plan = await hub.ensure('sample', false);
+  assert.equal(plan.action, 'create');
+  assert.deepEqual(calls, []);
+  assert.ok(!JSON.stringify(plan).includes('fixture-inference-key'));
+  assert.ok(!JSON.stringify(plan).includes(sample.accessToken));
+});
+
+test('explicit apiKey is used without listing or revealing site tokens and stays secret in summaries', async t => {
+  const { paths, hub } = await fixture(t, { accounts: [{ ...sample, apiKey: 'sk-explicit-inference-key' }] });
+  const calls = [];
+  const custom = createHub({ ...api, paths, fetchBalance: async () => ({ id: '419' }), listTokens: async () => { throw new Error('must not list tokens'); }, revealKeys: async () => { throw new Error('must not reveal keys'); }, runMagpie: async (...args) => calls.push(args) });
+  const plan = await custom.ensure('sample', false);
+  assert.equal(plan.action, 'create');
+  assert.ok(!JSON.stringify(plan).includes('sk-explicit-inference-key'));
+  assert.ok(!JSON.stringify(await hub.list()).includes('sk-explicit-inference-key'));
+  assert.deepEqual(calls, []);
+});
+
+test('legacy routeEnabled omission is unmanaged and never triggers provider writes', async t => {
+  const { paths } = await fixture(t, { accounts: [{ ...sample, routeEnabled: undefined }] });
+  const calls = [];
+  const hub = createHub({ ...api, paths, runMagpie: (...args) => { calls.push(args); }, fetchBalance: () => { throw new Error('must not access site'); } });
+  assert.equal((await hub.ensure('sample', true)).action, 'unmanaged');
+  await hub.pollProvidersLocked(true);
+  assert.deepEqual(calls, []);
+});
+
+test('explicit routeEnabled=false is reconciled by the background provider poll', async t => {
+  const { paths } = await fixture(t, { accounts: [{ ...sample, routeEnabled: false }] });
+  await api.writeJsonAtomic(paths.providers, { providers: [boundProvider('sk-explicit-inference-key')] });
+  const calls = [];
+  const hub = createHub({ ...api, paths, runMagpie: async args => { calls.push(args); return ''; } });
+  await hub.pollProvidersLocked(true);
+  assert.ok(calls.some(args => args[0] === 'provider' && args[1] === 'off' && args[2] === 'sample'));
+});
+
+test('temporary quota never toggles an unmanaged legacy provider', async t => {
+  const { paths } = await fixture(t);
+  let called = false;
+  const account = { ...sample, routeEnabled: undefined, tempQuota: true };
+  const result = await api.applyTempQuota(account, 0, { accounts: {} }, paths, { enabled: true });
+  assert.equal(result, 'disabled-config');
+  assert.equal(called, false);
+});
+
+test('all management actions are registered as tools with constrained argument schemas', async t => {
+  const { paths, hub } = await fixture(t);
+  const tools = api.createTools(hub, paths);
+  for (const name of ['newapi_sites', 'newapi_site_add', 'newapi_site_update', 'newapi_site_remove', 'newapi_provider', 'newapi_checkin', 'newapi_refresh', 'newapi_notices', 'newapi_notices_read']) {
+    assert.ok(tools[name], `missing ${name}`);
+    assert.equal(tools[name].args.type, 'object');
+  }
+  assert.ok(tools.newapi_site_add.args.properties.apiKey);
+  assert.ok(tools.newapi_site_remove.args.required.includes('confirm'));
+});
+
+test('provider conflict and mismatched identity never change routing', async t => {
+  const { paths } = await fixture(t);
+  await api.writeJsonAtomic(paths.providers, { providers: [{ ...boundProvider(), chat: 'https://wrong.example/v1', key: 'private' }] });
+  let called = false;
+  const hub = createHub({ ...api, paths, runMagpie: () => { called = true; }, fetchBalance: async () => ({ id: '419' }) });
+  assert.equal((await hub.ensure('sample', true)).action, 'conflict');
+  assert.equal(called, false);
+});
+
+test('provider creation is journaled, bound, kept off until model refresh, then enabled', async t => {
+  const { paths } = await fixture(t, { accounts: [{ ...sample, name: 'Site (victim)' }] });
+  const calls = [];
+  let off = true;
+  const key = 'sk-fixture-inference-key';
+  const runMagpie = async (args, _timeout, stdin) => {
+    calls.push({ args, stdin });
+    const [verb, action, id] = args;
+    if (verb === 'provider' && action === 'add') {
+      await api.writeJsonAtomic(paths.providers, { providers: [{ ...boundProvider(''), key: '' }] });
+      return '✓ added Site (victim) (sample)\n  no models exposed yet\n';
+    }
+    if (verb === 'provider' && action === 'off') { off = true; return ''; }
+    if (verb === 'provider' && action === 'keys') return key;
+    if (verb === 'provider' && action === 'set') return '';
+    if (verb === 'provider' && action === 'refresh') return '✓ 4 models from site.example\n';
+    if (verb === 'provider' && action === 'on') { off = false; return ''; }
+    if (verb === 'providers') return `Sample custom  sample  https://site.example  ${off ? '○ switched off' : '● switched on'}\n`;
+    throw new Error(`unexpected command: ${args.join(' ')}`);
+  };
+  const hub = createHub({
+    ...api, paths, runMagpie,
+    fetchBalance: async () => ({ id: '419' }),
+    listTokens: async () => [{ id: 1, status: 1 }],
+    revealKeys: async () => new Map([['1', key]]),
+    setProviderKey: async (_id, value) => {
+      assert.equal(value, key);
+      const doc = await api.readJson(paths.providers, null);
+      doc.providers[0].key = key;
+      await api.writeJsonAtomic(paths.providers, doc);
+    },
+    liveProvider: async (id, account, livePaths) => {
+      assert.equal(id, 'sample');
+      assert.equal(account.providerId, 'sample');
+      assert.equal(livePaths.providers, paths.providers);
+      return { off };
+    },
+  });
+  const result = await hub.ensure('sample', true);
+  assert.deepEqual(result, { providerId: 'sample', action: 'created-on', models: 4, code: 'ready' });
+  assert.equal(off, false);
+  assert.deepEqual(calls.map(c => c.args.slice(0, 3)), [
+    ['provider', 'add', 'Site (victim)'],
+    ['provider', 'off', 'sample'],
+    ['provider', 'keys', 'sample'],
+    ['provider', 'set', 'sample'],
+    ['provider', 'refresh', 'sample'],
+    ['provider', 'on', 'sample'],
+  ]);
+  assert.equal(calls.find(c => c.args[1] === 'add').args.includes(`balance=https://site.example/api/usage/token`), true);
+  assert.ok(!JSON.stringify(result).includes(key));
+});
+
+test('temporary quota provider route off then on restores plugin ownership', async t => {
+  const { paths } = await fixture(t, { accounts: [{ ...sample, tempQuota: true, apiKey: 'sk-explicit-inference-key' }] });
+  await api.writeJsonAtomic(paths.providers, { providers: [boundProvider('sk-explicit-inference-key')] });
+  await api.writeJsonAtomic(join(paths.base, 'providers-managed.json'), { sites: { sample: { created: true, routeOff: false } } });
+  await api.writeJsonAtomic(paths.control, { managed: {}, manualOn: { sample: true }, pending: {} });
+  let off = false;
+  const runMagpie = async args => {
+    if (args[0] === 'provider' && args[1] === 'off') { off = true; return ''; }
+    if (args[0] === 'provider' && args[1] === 'on') { off = false; return ''; }
+    if (args[0] === 'providers') return `Sample custom  sample  https://site.example  ${off ? '○ switched off' : '● switched on'}\\n`;
+    return '';
+  };
+  const adopt = async (_account, controlPaths) => {
+    const control = await api.readJson(controlPaths.control, { managed: {}, manualOn: {}, pending: {} });
+    delete control.manualOn.sample;
+    control.managed.sample = true;
+    await api.writeJsonAtomic(controlPaths.control, control);
+  };
+  const hub = createHub({ ...api, paths, runMagpie, fetchBalance: async () => ({ id: '419' }), adoptCreatedTempProvider: adopt, liveProvider: async () => ({ off }) });
+  await hub.update('sample', { routeEnabled: false });
+  assert.equal((await hub.ensure('sample', true)).action, 'off');
+  assert.equal(off, true);
+  await hub.update('sample', { routeEnabled: true });
+  assert.equal((await hub.ensure('sample', true)).action, 'waiting-for-temporary-quota');
+  const control = await api.readJson(paths.control, null);
+  assert.equal(control.managed.sample, true);
+  assert.equal(control.manualOn.sample, undefined);
+  assert.equal(off, true);
+});
+
+test('reconciled provider remains off during background polling until explicit ensure', async t => {
+  const { paths } = await fixture(t);
+  await api.writeJsonAtomic(paths.providers, { providers: [boundProvider('fixture-inference-key')] });
+  await api.writeJsonAtomic(join(paths.base, 'providers-managed.json'), { sites: { sample: { pending: true } } });
+  const calls = [];
+  let off = true;
+  const hub = createHub({
+    ...api, paths,
+    runMagpie: async args => { calls.push(args); if (args[0] === 'providers') return 'Sample custom  sample  https://site.example  ○ switched off\n'; return ''; },
+    fetchBalance: async () => ({ id: '419' }),
+    listTokens: async () => [{ id: 1, status: 1 }],
+    revealKeys: async () => new Map([['1', 'fixture-inference-key']]),
+    liveProvider: async (id, account, livePaths) => ({ off, id, account, livePaths }),
+  });
+  assert.equal((await hub.reconcile('sample')).action, 'reconciled-off');
+  const result = await hub.ensureLocked('sample', true, false);
+  assert.equal(result.action, 'held-off');
+  assert.ok(!calls.some(args => args[1] === 'on'));
+});
+
+test('notices are public reads, baseline once, then hash-deduplicated local events', async t => {
+  const { paths } = await fixture(t);
+  let content = '<b>first</b>';
+  const opts = [];
+  const hub = createHub({ ...api, paths, siteJson: async (_account, path, option) => { assert.equal(path, '/api/notice'); opts.push(option); return { status: 200, data: { success: true, data: content } }; } });
+  await hub.pollNotices(true);
+  assert.equal((await hub.notices()).events.length, 0);
+  content = '<script>untrusted</script> changed';
+  await hub.pollNotices(true);
+  await hub.pollNotices(true);
+  const notices = await hub.notices();
+  assert.equal(notices.events.length, 1);
+  assert.equal(notices.events[0].content, content);
+  assert.ok(opts.every(option => !option?.headers?.Authorization));
+});
+
+test('unknown notice response never erases the last good announcement', async t => {
+  const { paths } = await fixture(t);
+  let broken = false;
+  const hub = createHub({ ...api, paths, siteJson: async () => broken ? { status: 200, data: { data: {} } } : { status: 200, data: { success: true, data: 'baseline' } } });
+  await hub.pollNotices(true);
+  broken = true;
+  await hub.pollNotices(true);
+  const notices = await hub.notices();
+  assert.equal(notices.sites.sample.content, 'baseline');
+  assert.ok(notices.sites.sample.error);
+});

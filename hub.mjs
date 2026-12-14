@@ -1,0 +1,351 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { accountDay, assertProviderId, noticeKey, siteBase, validateConfig } from './core.mjs';
+
+const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
+const SITE_FIELDS = new Set(['providerId', 'siteUrl', 'userId', ...EDITABLE]);
+const has = (o, key) => Object.hasOwn(o ?? {}, key);
+const cleanKey = key => typeof key === 'string' && /^[A-Za-z0-9_-]{8,512}$/.test(key) && !/^nap_/i.test(key) && !key.includes('*') ? (key.startsWith('sk-') ? key : `sk-${key}`) : null;
+const normalizedSiteKey = value => cleanKey(value) || (typeof value === 'string' && /^nap_[^\s]{1,4096}$/i.test(value) ? value : null);
+const magpieId = value => /^[a-z0-9][a-z0-9-]{0,127}$/.test(String(value ?? ''));
+
+export function assertBinding(provider, account) {
+  const root = siteBase(account);
+  const api = `${root}/v1`;
+  if (provider.account || provider.preset || provider.plugin) throw new Error('provider binding conflict');
+  const routes = ['chat', 'responses', 'anthropic', 'gemini', 'decide', 'mediaURL', 'modelsURL'];
+  let routeSeen = false;
+  for (const key of routes) {
+    if (!provider[key]) continue;
+    const value = String(provider[key]).replace(/\/+$/, '');
+    if (value !== api) throw new Error('provider binding conflict');
+    routeSeen = true;
+  }
+  const balance = String(provider.balanceURL ?? '').replace(/\/+$/, '');
+  if (balance && !new Set([`${root}/api/user/self`, `${root}/api/usage/token`]).has(balance)) throw new Error('provider binding conflict');
+  if (!routeSeen) throw new Error('provider binding conflict');
+  const user = Object.entries(provider.headers ?? {}).find(([key]) => key.toLowerCase() === 'new-api-user')?.[1];
+  if (user !== undefined && String(user) !== String(account.userId)) throw new Error('provider identity conflict');
+}
+
+export function createHub(io) {
+  const { paths, readJson, writeJsonAtomic, acquireLease, releaseLease, runMagpie, siteJson, fetchBalance, listTokens, revealKeys } = io;
+  const registry = join(paths.base, 'providers-managed.json');
+  const noticePath = join(paths.base, 'notices.json');
+
+  async function config() { return (await readJson(paths.accounts, null)) ?? { schedule: { time: '00:05', timeZone: 'Asia/Shanghai' }, accounts: [] }; }
+  async function revision() {
+    try { return noticeKey(await readFile(paths.accounts, 'utf8')); }
+    catch (error) { if (error.code === 'ENOENT') return 'new'; throw error; }
+  }
+  async function list() {
+    const cfg = await config(); validateConfig(cfg);
+    const state = await readJson(paths.state, { accounts: {} });
+    const providers = await readJson(paths.providers, { providers: [] });
+    const managed = await managedDoc();
+    return {
+      revision: await revision(), enabled: cfg.enabled !== false, dryRun: cfg.dryRun === true,
+      sites: cfg.accounts.map(a => {
+        const e = state.accounts?.[a.providerId] ?? {};
+        const provider = io.findProvider(providers, a.providerId);
+        return {
+          providerId: a.providerId, name: a.name || a.providerId, siteUrl: siteBase(a), userId: String(a.userId),
+          accessTokenConfigured: Boolean(a.accessToken), apiKeyConfigured: Boolean(a.apiKey), proxyConfigured: Boolean(a.proxy),
+          enabled: a.enabled !== false, checkinEnabled: a.checkinEnabled !== false,
+          routeEnabled: a.routeEnabled ?? null, noticeEnabled: a.noticeEnabled !== false,
+          checkinTime: a.checkinTime ?? null, checkinTimeZone: a.checkinTimeZone || cfg.schedule?.timeZone || 'Asia/Shanghai',
+          tempQuota: a.tempQuota === true, hasProvider: Boolean(provider),
+          checkin: e.checkin ? { outcome: e.checkin.outcome, code: e.checkin.code, at: e.checkin.at, date: e.checkinAttempts?.date } : null,
+          balance: e.balance?.balance ?? null,
+          temporary: e.tempQuota ? {
+            availableUsd: e.tempQuota.availableUsd ?? null, expiresAt: e.tempQuota.expiresAt ?? null,
+            checkedAt: e.tempQuota.checkedAt ?? null, action: e.tempQuota.action ?? null,
+            stale: e.tempQuota.stale === true || e.tempQuota.action === 'error',
+          } : null,
+          routing: {
+            ...(e.providerSync ? { action: e.providerSync.action, code: e.providerSync.code, at: e.providerSync.at } : {}),
+            ...(managed.sites?.[a.providerId] ? {
+              createdByPlugin: managed.sites[a.providerId].created === true,
+              pending: managed.sites[a.providerId].pending === true,
+              finalizing: managed.sites[a.providerId].finalize === true,
+              heldOff: managed.sites[a.providerId].holdOff === true,
+              routeOff: managed.sites[a.providerId].routeOff === true,
+            } : {}),
+          },
+        };
+      }),
+    };
+  }
+  async function locked(operation) {
+    const lease = await acquireLease(paths);
+    if (!lease) throw new Error('busy: scheduler or configuration update in progress');
+    try { return await operation(); } finally { await releaseLease(lease); }
+  }
+  async function mutate(change, expectedRevision) {
+    return locked(async () => {
+      if (expectedRevision && expectedRevision !== await revision()) throw new Error('configuration revision conflict');
+      const cfg = await config();
+      await change(cfg);
+      validateConfig(cfg);
+      await writeJsonAtomic(paths.accounts, cfg);
+      return list();
+    });
+  }
+  async function add(input, expectedRevision) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !SITE_FIELDS.has(k))) throw new Error('unsupported site fields');
+    if (!magpieId(input.providerId)) throw new Error('provider id must use lowercase letters, digits and hyphens for a native Magpie provider');
+    return mutate(async cfg => {
+      if (cfg.accounts.some(a => a.providerId === input.providerId)) throw new Error('duplicate provider id');
+      cfg.accounts.push({ enabled: true, checkinEnabled: true, routeEnabled: true, noticeEnabled: true, ...input });
+    }, expectedRevision);
+  }
+  async function update(id, patch, expectedRevision) {
+    assertProviderId(id);
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('invalid site patch');
+    if (Object.keys(patch).some(k => ['providerId', 'siteUrl', 'userId'].includes(k))) throw new Error('rebind is not an ordinary update; add a new site id instead');
+    if (Object.keys(patch).some(k => !EDITABLE.has(k))) throw new Error('unsupported site fields');
+    return mutate(async cfg => {
+      const site = cfg.accounts.find(a => a.providerId === id);
+      if (!site) throw new Error('unknown site');
+      Object.assign(site, patch);
+    }, expectedRevision);
+  }
+  async function remove(id, expectedRevision) {
+    assertProviderId(id);
+    return mutate(async cfg => {
+      if (!cfg.accounts.some(a => a.providerId === id)) throw new Error('unknown site');
+      cfg.accounts = cfg.accounts.filter(a => a.providerId !== id);
+      // This unregisters the management account only. A native provider, its
+      // keys, routing groups, claims and history are deliberately not deleted.
+    }, expectedRevision);
+  }
+  async function managedDoc() { return (await readJson(registry, { sites: {} })) ?? { sites: {} }; }
+  async function saveManaged(doc) { await writeJsonAtomic(registry, doc); }
+  async function providerDoc() {
+    const doc = await readJson(paths.providers, null);
+    if (!doc || (!Array.isArray(doc.providers) && (!doc.providers || typeof doc.providers !== 'object'))) throw new Error('providers registry unavailable');
+    return doc;
+  }
+  async function saveKey(id, key) {
+    await io.setProviderKey(id, key);
+    const saved = (await runMagpie(['provider', 'keys', id])).split(/\r?\n/).map(x => cleanKey(x.trim()));
+    if (!saved.includes(key)) throw new Error('provider key readback mismatch');
+  }
+  async function refreshModels(id) {
+    const output = (await runMagpie(['provider', 'refresh', id], 45000)).replace(/\x1b\[[0-9;]*m/g, '');
+    const count = output.match(/(?:^|\n)\s*(?:[✓+!]\s*)?(\d+) models? from\b/i)?.[1];
+    if (count === undefined) throw new Error('provider model refresh result unreadable; provider kept off');
+    if (Number(count) < 1) throw new Error('provider returned no models; provider kept off');
+    return Number(count);
+  }
+  async function plan(account, cfg) {
+    if (cfg.enabled === false || cfg.dryRun || account.enabled === false || account.routeEnabled === undefined) return { action: 'unmanaged' };
+    const provider = io.findProvider(await providerDoc(), account.providerId);
+    if (provider) {
+      try { assertBinding(provider, account); } catch { return { action: 'conflict', code: 'binding' }; }
+    }
+    if (account.routeEnabled === false) return { action: provider ? 'off' : 'absent', provider };
+    if (!magpieId(account.providerId)) return { action: 'conflict', code: 'invalid-provider-id' };
+    if (account.proxy && !provider) return { action: 'needs-proxy', code: 'management-proxy-does-not-configure-provider-proxy' };
+    const identity = await fetchBalance(account);
+    if (String(identity.id) !== String(account.userId)) return { action: 'conflict', code: 'identity' };
+    let key = cleanKey(account.apiKey);
+    let selected = [];
+    let enabledCount = 0;
+    if (!key) {
+      const tokens = await listTokens(account);
+      const enabled = tokens.filter(t => t.status === 1);
+      enabledCount = enabled.length;
+      selected = account.tokenId !== undefined ? enabled.filter(t => String(t.id) === String(account.tokenId)) : enabled;
+      if (account.tokenId !== undefined && selected.length !== 1) return { action: 'needs-key', code: 'selected-token-unavailable', enabledTokens: enabledCount };
+      const keys = await revealKeys(account, selected.map(t => t.id));
+      const current = cleanKey(provider?.key);
+      if (account.tokenId === undefined && current && [...keys.values()].map(cleanKey).includes(current)) key = current;
+      else if (selected.length === 1 && keys.size === 1) key = cleanKey(keys.get(String(selected[0].id)));
+    }
+    if (!key || key === cleanKey(account.accessToken)) return { action: 'needs-key', code: 'ambiguous-or-unavailable', enabledTokens: enabledCount };
+    return { action: provider ? 'sync' : 'create', key, provider, needsKeyWrite: cleanKey(provider?.key) !== key };
+  }
+  async function finalizeCreated(id, account, managed) {
+    const record = managed.sites[id];
+    if (!record?.created || !record.finalize) return { providerId: id, action: 'ready' };
+    const provider = io.findProvider(await providerDoc(), id);
+    if (!provider) throw new Error('created provider missing during finalization');
+    assertBinding(provider, account);
+    if (record.holdOff) return { providerId: id, action: 'held-off', code: 'explicit-ensure-required' };
+    await runMagpie(['provider', 'set', id, 'list=on']);
+    const modelCount = await refreshModels(id);
+    if (account.tempQuota === true) {
+      await io.adoptCreatedTempProvider(account, paths);
+    } else {
+      await runMagpie(['provider', 'on', id]);
+      if ((await io.liveProvider(id, account, paths)).off) throw new Error('provider enable readback mismatch');
+    }
+    record.finalize = false;
+    record.routeOff = false;
+    record.at = new Date().toISOString();
+    await saveManaged(managed);
+    return { providerId: id, action: account.tempQuota ? 'created-off' : 'created-on', models: modelCount, code: account.tempQuota ? 'waiting-for-temporary-quota' : 'ready' };
+  }
+  async function ensureLocked(id, apply = false, explicit = false) {
+    assertProviderId(id);
+    const cfg = await config(); validateConfig(cfg);
+    const account = cfg.accounts.find(a => a.providerId === id);
+    if (!account) throw new Error('unknown site');
+    const managed = await managedDoc(); managed.sites ??= {};
+    if (managed.sites[id]?.pending) return { providerId: id, action: 'pending', code: 'inspect-native-provider-before-reconcile' };
+    const result = await plan(account, cfg);
+    const safe = {
+      providerId: id, action: result.action,
+      ...(result.code ? { code: result.code } : {}),
+      ...(result.enabledTokens !== undefined ? { enabledTokens: result.enabledTokens } : {}),
+    };
+    if (!apply || ['unmanaged', 'absent', 'conflict', 'needs-key', 'needs-proxy'].includes(result.action)) return safe;
+    const previous = managed.sites[id];
+    if (previous?.holdOff && !explicit) return { providerId: id, action: 'held-off', code: 'explicit-ensure-required' };
+    if (previous?.holdOff && explicit) { previous.holdOff = false; await saveManaged(managed); }
+    if (result.action === 'off') {
+      await runMagpie(['provider', 'off', id]);
+      managed.sites[id] = { ...(previous ?? {}), siteUrl: siteBase(account), userId: String(account.userId), routeOff: true, at: new Date().toISOString() };
+      await saveManaged(managed);
+      return { providerId: id, action: 'off' };
+    }
+    if (result.action === 'create') {
+      if (previous?.created) return { providerId: id, action: 'absent', code: 'removed-provider-not-recreated' };
+      managed.sites[id] = { siteUrl: siteBase(account), userId: String(account.userId), pending: true, at: new Date().toISOString() };
+      await saveManaged(managed);
+      const output = await runMagpie(['provider', 'add', account.name || id,
+        `id=${id}`, `url=${siteBase(account)}/v1`, `responses=${siteBase(account)}/v1`,
+        `balance=${siteBase(account)}/api/usage/token`, `header.New-Api-User=${account.userId}`, 'list=off']);
+      const addLine = output.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).find(line => /\badded\b/i.test(line));
+      const addedId = addLine?.match(/\(([^()\s]+)\)\s*$/)?.[1];
+      if (!addedId) throw new Error('provider add result unclear; inspect native providers before retrying');
+      if (addedId !== id) {
+        // Never switch off an unexpected provider based only on CLI text. Keep
+        // the operation pending until an explicit reconcile can bind it to this site.
+        managed.sites[id] = { siteUrl: siteBase(account), userId: String(account.userId), pending: true, unexpectedProviderId: addedId, at: new Date().toISOString() };
+        await saveManaged(managed);
+        return { providerId: id, action: 'pending', code: 'provider-id-race-inspect-required' };
+      }
+      const live = io.findProvider(await providerDoc(), id);
+      if (!live) throw new Error('provider creation needs reconciliation');
+      assertBinding(live, account);
+      await runMagpie(['provider', 'off', id]);
+      await saveKey(id, result.key);
+      managed.sites[id] = { siteUrl: siteBase(account), userId: String(account.userId), created: true, pending: false, finalize: true, routeOff: true, at: new Date().toISOString() };
+      await saveManaged(managed);
+      return finalizeCreated(id, account, managed);
+    }
+    if (result.needsKeyWrite) await saveKey(id, result.key);
+    if (previous?.finalize) return finalizeCreated(id, account, managed);
+    if (previous?.routeOff === true) {
+      if (account.tempQuota === true) {
+        // An explicit route re-enable re-establishes quota ownership. The
+        // provider remains off until the next fresh quota reading says on.
+        await io.adoptCreatedTempProvider(account, paths);
+        previous.routeOff = false;
+        previous.at = new Date().toISOString();
+        await saveManaged(managed);
+        return { providerId: id, action: 'waiting-for-temporary-quota' };
+      }
+      await runMagpie(['provider', 'on', id]);
+      if ((await io.liveProvider(id, account, paths)).off) throw new Error('provider enable readback mismatch');
+      previous.routeOff = false;
+      previous.at = new Date().toISOString();
+      await saveManaged(managed);
+    }
+    return { providerId: id, action: result.needsKeyWrite ? 'synced' : 'ready' };
+  }
+  async function ensure(id, apply = false) { return locked(() => ensureLocked(id, apply, true)); }
+  async function reconcile(id) {
+    return locked(async () => {
+      assertProviderId(id);
+      const cfg = await config(); validateConfig(cfg);
+      const account = cfg.accounts.find(a => a.providerId === id);
+      if (!account) throw new Error('unknown site');
+      const providers = await providerDoc();
+      const managed = await managedDoc(); managed.sites ??= {};
+      const pending = managed.sites?.[id];
+      if (!pending?.pending) throw new Error('no pending operation');
+      let provider = io.findProvider(providers, id);
+      if (!provider && pending.unexpectedProviderId) {
+        const unexpected = io.findProvider(providers, pending.unexpectedProviderId);
+        if (unexpected) {
+          assertBinding(unexpected, account);
+          pending.orphanedProviderId = pending.unexpectedProviderId;
+          await saveManaged(managed);
+          return { providerId: id, action: 'pending', code: 'unexpected-provider-id-inspect-before-off' };
+        }
+      }
+      if (!provider) {
+        managed.sites[id] = { siteUrl: siteBase(account), userId: String(account.userId), pending: false, retryable: true, orphanedProviderId: pending.orphanedProviderId, at: new Date().toISOString() };
+        await saveManaged(managed);
+        return { providerId: id, action: 'cleared-absent', code: 'retry-ensure-explicitly' };
+      }
+      assertBinding(provider, account);
+      await runMagpie(['provider', 'off', id]);
+      managed.sites[id] = { siteUrl: siteBase(account), userId: String(account.userId), pending: false, created: true, finalize: true, routeOff: true, holdOff: true, at: new Date().toISOString() };
+      await saveManaged(managed);
+      return { providerId: id, action: 'reconciled-off', code: 'explicit-ensure-required-to-enable' };
+    });
+  }
+  async function pollProvidersLocked(force = false) {
+    const cfg = await config(); validateConfig(cfg);
+    if (cfg.enabled === false || cfg.dryRun) return;
+    const state = await readJson(paths.state, { accounts: {} }); state.accounts ??= {};
+    for (const a of cfg.accounts) {
+      if (a.enabled === false || a.routeEnabled === undefined) continue;
+      if (a.routeEnabled === true && a.tempQuota !== true && io.releaseTempQuotaProviderLocked) await io.releaseTempQuotaProviderLocked(paths, a.providerId).catch(() => {});
+      const entry = state.accounts[a.providerId] ??= {};
+      if (!force && entry.providerSync?.at && Date.now() - Date.parse(entry.providerSync.at) < 15 * 60000) continue;
+      let result;
+      try { result = await ensureLocked(a.providerId, true, false); }
+      catch { result = { providerId: a.providerId, action: 'error', code: 'native-sync-failed-check-pending' }; }
+      entry.providerSync = { ...result, at: new Date().toISOString() };
+      await writeJsonAtomic(paths.state, state);
+    }
+  }
+
+  async function notices() { return (await readJson(noticePath, null)) ?? { sites: {}, events: [] }; }
+  async function pollNoticesLocked(force = false) {
+    const cfg = await config();
+    if (cfg.enabled === false || cfg.dryRun) return;
+    const doc = await notices(); doc.sites ??= {}; doc.events ??= [];
+    for (const account of cfg.accounts) {
+      if (account.enabled === false || account.noticeEnabled === false) continue;
+      const root = siteBase(account), id = account.providerId, previous = doc.sites[id];
+      if (!force && previous?.checkedAt && Date.now() - Date.parse(previous.checkedAt) < 3600000) continue;
+      const at = new Date().toISOString();
+      try {
+        // Public endpoint: never send an account's bearer token to announcements.
+        const response = await siteJson(account, '/api/notice', {});
+        const payload = response.data;
+        const raw = typeof payload === 'string' ? payload : payload?.success !== false && typeof payload?.data === 'string' ? payload.data : null;
+        if (response.status < 200 || response.status >= 300 || raw === null || raw.length > 65536) throw new Error('unreadable notice');
+        const content = raw.trim();
+        const hash = noticeKey(content);
+        const changed = previous && previous.siteUrl === root && hash !== previous.hash;
+        if (changed && content) doc.events.push({ providerId: id, siteUrl: root, at, hash, content, read: false });
+        doc.sites[id] = { siteUrl: root, content, hash, checkedAt: at, changedAt: changed ? at : previous?.changedAt ?? null };
+      } catch {
+        doc.sites[id] = { ...(previous ?? { siteUrl: root }), checkedAt: at, error: '公告读取失败，保留上次内容' };
+      }
+      doc.events = doc.events.slice(-200);
+      await writeJsonAtomic(noticePath, doc);
+    }
+  }
+  async function pollNotices(force = false) { return locked(() => pollNoticesLocked(force)); }
+  async function markNoticesRead() {
+    return locked(async () => {
+      const doc = await notices(); for (const event of doc.events) event.read = true;
+      await writeJsonAtomic(noticePath, doc); return { action: 'marked-read' };
+    });
+  }
+  async function site(id) {
+    assertProviderId(id);
+    const cfg = await config(); validateConfig(cfg);
+    const account = cfg.accounts.find(a => a.providerId === id);
+    return account ? { account, cfg } : null;
+  }
+  return { list, add, update, remove, ensure, ensureLocked, reconcile, plan, pollProvidersLocked, notices, pollNotices, pollNoticesLocked, markNoticesRead, site };
+}

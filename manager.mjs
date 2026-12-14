@@ -14,7 +14,7 @@ const read = async (p, fb) => {
   try { return JSON.parse(await readFile(p, "utf8")); } catch { return fb; }
 };
 const out = (x) => console.log(JSON.stringify(x, null, 2));
-const money = (q) => (typeof q === "number" ? Math.round((q / 500000) * 100) / 100 : null);
+const money = (usd) => (typeof usd === "number" ? Math.round(usd * 100) / 100 : null);
 
 async function status() {
   const cfg = await read(paths.accounts, { accounts: [] });
@@ -26,7 +26,9 @@ async function status() {
   const sites = (cfg.accounts ?? []).map((a) => {
     const e = state.accounts?.[a.providerId] ?? {};
     const c = e.checkin ?? {};
-    const fresh = e.checkinAttempts?.date === today;
+    const siteToday = __test.accountDay(a, cfg);
+    const fresh = e.checkinAttempts?.date === siteToday;
+    const quotaPerUsd = Number.isFinite(a.quotaPerUsd) && a.quotaPerUsd > 0 ? a.quotaPerUsd : 500000;
     return {
       providerId: a.providerId,
       name: a.name,
@@ -34,13 +36,14 @@ async function status() {
       checkinEnabled: a.checkinEnabled !== false,
       checkinTime: a.checkinTime ?? null,
       tempQuota: a.tempQuota === true,
+      date: siteToday,
       today: fresh ? (c.outcome ?? "pending") : "pending",
       code: fresh ? (c.code ?? null) : null,
       message: fresh ? (c.message ?? null) : null,
-      reward: fresh ? money(c.rewardQuota) : null,
+      reward: fresh && typeof c.rewardQuota === "number" ? money(c.rewardQuota / quotaPerUsd) : null,
       checkedAt: c.at ?? null,
       attempts: fresh ? (e.checkinAttempts?.n ?? 0) : 0,
-      manualAttempts: e.manualAttempts?.date === today ? (e.manualAttempts.n ?? 0) : 0,
+      manualAttempts: e.manualAttempts?.date === siteToday ? (e.manualAttempts.n ?? 0) : 0,
       balance: typeof e.balance?.balance === "number" ? e.balance.balance : null,
       balanceError: e.balance?.error ?? null,
     };
