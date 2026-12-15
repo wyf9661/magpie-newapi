@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { accountDay, assertProviderId, noticeKey, siteBase, validateConfig } from './core.mjs';
-import { manualOnly } from './accounts.mjs';
+import { LEGACY_PROVIDER, manualOnly } from './accounts.mjs';
 
 const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
 const SITE_FIELDS = new Set(['providerId', 'siteUrl', 'userId', ...EDITABLE]);
@@ -95,9 +95,15 @@ export function createHub(io) {
   async function add(input, expectedRevision) {
     if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !SITE_FIELDS.has(k))) throw new Error('unsupported site fields');
     if (!magpieId(input.providerId)) throw new Error('provider id must use lowercase letters, digits and hyphens for a native Magpie provider');
+    if (input.providerId === LEGACY_PROVIDER && paths.auth) {
+      const saved = await readJson(paths.auth, {});
+      if (Object.keys(saved).some(key => key === LEGACY_PROVIDER || key.startsWith(LEGACY_PROVIDER + '#'))) {
+        throw new Error('provider id is reserved by an existing legacy site binding');
+      }
+    }
     return mutate(async cfg => {
       if (cfg.accounts.some(a => a.providerId === input.providerId)) throw new Error('duplicate provider id');
-      cfg.accounts.push({ enabled: true, checkinEnabled: true, routeEnabled: true, noticeEnabled: true, ...input });
+      cfg.accounts.push({ enabled: true, checkinEnabled: true, noticeEnabled: true, nativeProvider: true, ...input });
     }, expectedRevision);
   }
   async function update(id, patch, expectedRevision) {
@@ -140,6 +146,7 @@ export function createHub(io) {
     return Number(count);
   }
   async function plan(account, cfg) {
+    if (account.nativeProvider === true) return { action: 'native-provider' };
     if (cfg.enabled === false || cfg.dryRun || account.enabled === false || account.routeEnabled === undefined) return { action: 'unmanaged' };
     const provider = io.findProvider(await providerDoc(), account.providerId);
     if (provider) {
@@ -201,7 +208,7 @@ export function createHub(io) {
       ...(result.code ? { code: result.code } : {}),
       ...(result.enabledTokens !== undefined ? { enabledTokens: result.enabledTokens } : {}),
     };
-    if (!apply || ['unmanaged', 'absent', 'conflict', 'needs-key', 'needs-proxy'].includes(result.action)) return safe;
+    if (!apply || ['unmanaged', 'native-provider', 'absent', 'conflict', 'needs-key', 'needs-proxy'].includes(result.action)) return safe;
     const previous = managed.sites[id];
     if (previous?.holdOff && !explicit) return { providerId: id, action: 'held-off', code: 'explicit-ensure-required' };
     if (previous?.holdOff && explicit) { previous.holdOff = false; await saveManaged(managed); }
@@ -264,6 +271,7 @@ export function createHub(io) {
       const cfg = await config(); validateConfig(cfg);
       const account = cfg.accounts.find(a => a.providerId === id);
       if (!account) throw new Error('unknown site');
+      if (account.nativeProvider === true) return { providerId: id, action: 'native-provider' };
       const providers = await providerDoc();
       const managed = await managedDoc(); managed.sites ??= {};
       const pending = managed.sites?.[id];
@@ -295,7 +303,7 @@ export function createHub(io) {
     if (cfg.enabled === false || cfg.dryRun) return;
     const state = await readJson(paths.state, { accounts: {} }); state.accounts ??= {};
     for (const a of cfg.accounts) {
-      if (a.enabled === false || a.routeEnabled === undefined) continue;
+      if (a.enabled === false || a.nativeProvider === true || a.routeEnabled === undefined) continue;
       if (a.routeEnabled === true && a.tempQuota !== true && io.releaseTempQuotaProviderLocked) await io.releaseTempQuotaProviderLocked(paths, a.providerId).catch(() => {});
       const entry = state.accounts[a.providerId] ??= {};
       if (!force && entry.providerSync?.at && Date.now() - Date.parse(entry.providerSync.at) < 15 * 60000) continue;

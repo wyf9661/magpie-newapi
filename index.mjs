@@ -10,7 +10,7 @@ import { execFile } from "node:child_process";
 import { accountDay, assertProviderId, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
 import { assertBinding, createHub } from "./hub.mjs";
 
-import { PROVIDER, SOURCE, accountStore, sameAccount, manualOnly } from "./accounts.mjs";
+import { SOURCE, accountStore, sameAccount, manualOnly, siteProviderId, identity, siteAssignments } from "./accounts.mjs";
 import { loginMethods } from "./login.mjs";
 import { createBindings } from './bindings.mjs';
 import { createRouting } from './routing.mjs';
@@ -362,6 +362,7 @@ async function setProviderKey(providerId, key) {
 async function syncKey(account, paths, cfg) {
   if (cfg?.enabled === false || cfg?.dryRun || account.enabled === false || account.routeEnabled !== true) return { action: "disabled-config" };
   const providerId = assertProviderId(account.providerId);
+  if (account.nativeProvider === true) return { action: "native-provider" };
   const result = { action: "none", message: "" };
   const provider = findProvider(await readJson(paths.providers, null), providerId);
   if (!provider) return { action: "warn", message: `providers.json 里没有 ${providerId}` };
@@ -455,6 +456,7 @@ async function adoptCreatedTempProvider(account, paths) {
 }
 
 async function applyTempQuota(account, available, state, paths, cfg, options = {}) {
+  if (account.nativeProvider === true) return "native-provider";
   if (cfg?.enabled === false || cfg?.dryRun || account.enabled === false || account.routeEnabled !== true) return "disabled-config";
   const pid = assertProviderId(account.providerId);
   const provider = await liveProvider(pid, account, paths);
@@ -537,7 +539,7 @@ async function releaseTempQuotaProviderLocked(paths, providerId) {
   if (!cfg) return "disabled-config";
   validateConfig(cfg);
   const account = cfg.accounts.find(a => a.providerId === providerId);
-  if (!account || cfg.enabled === false || cfg.dryRun || account.enabled === false || account.routeEnabled !== true) return "disabled-config";
+  if (!account || account.nativeProvider === true || cfg.enabled === false || cfg.dryRun || account.enabled === false || account.routeEnabled !== true) return "disabled-config";
   if (account.tempQuota === true) return "still-managed";
   let control;
   try { control = JSON.parse(await readFile(paths.control, "utf8")); }
@@ -559,7 +561,7 @@ async function pollTempQuotaLocked(paths) {
   if (tempQuotaRunning || running) return;
   const cfg = await readJson(paths.accounts, null);
   validateConfig(cfg);
-  const accounts = (cfg?.accounts ?? []).filter((a) => a.enabled !== false && !manualOnly(a) && a.tempQuota === true && a.routeEnabled === true);
+  const accounts = (cfg?.accounts ?? []).filter((a) => a.enabled !== false && a.nativeProvider !== true && !manualOnly(a) && a.tempQuota === true && a.routeEnabled === true);
   if (!accounts.length || cfg.enabled === false || cfg.dryRun) return;
   tempQuotaRunning = true;
   try {
@@ -987,13 +989,12 @@ function createTools(hub, paths) {
       execute: async () => await hub.list(),
     },
     newapi_site_add: {
-      description: "添加一个 NewAPI 站点并立即按安全策略计划/接入它自己的原生 provider。一个站点一个 providerId；不会创建站点 token。accessToken 是管理令牌，apiKey 可选且必须是推理 API key。",
+      description: "添加一个 NewAPI 站点的独立 Magpie provider 配置。新 provider 会在插件宿主重新加载后出现在添加供应商列表；不会创建站点 token 或旧版自建 provider。accessToken 是管理令牌，apiKey 可选且必须是推理 API key。",
       args: { type: "object", properties: { ...siteProperties, expectedRevision: string }, required: ["providerId", "siteUrl", "userId", "accessToken"], additionalProperties: false },
       execute: async input => {
         const { expectedRevision, ...site } = input;
         const saved = await hub.add(site, expectedRevision);
-        const provider = await hub.ensure(site.providerId, true);
-        return { sites: saved.sites, provider };
+        return { sites: saved.sites, provider: { providerId: siteProviderId(site), action: 'restart-required' } };
       },
     },
     newapi_site_update: {
@@ -1016,7 +1017,7 @@ function createTools(hub, paths) {
       },
     },
     newapi_provider: {
-      description: "计划或执行单站原生 provider ensure，或收敛超时后的 pending 操作。ensure 只更新该站自己的 provider；不创建站点 token、不改模型分组。reconcile 会保持 provider 关闭，之后需再显式 ensure 才会开启。",
+      description: "旧版站点自建 custom provider 的计划/显式 ensure/reconcile 工具。由新站点独立 Magpie provider 管理的条目会安全 no-op；绝不创建站点 token、不改模型分组。",
       args: { type: "object", properties: { providerId: string, action: { type: "string", enum: ["plan", "ensure", "reconcile"] } }, required: ["providerId", "action"], additionalProperties: false },
       execute: async input => input.action === "reconcile"
         ? await hub.reconcile(input.providerId)
@@ -1115,52 +1116,94 @@ async function tick(paths) {
 }
 
 // ---------------------------------------------------------------------------
-// 单个原生 provider；兼容目录和旧账号的调度不依赖对外 provider 名。
-// 调度在插件宿主存活期间运行。
+// 每站一个原生 provider；动态站点通过有界 slots 注册，旧聚合 ID 仅在
+// 唯一旧账号身份可核实时保留为该站点的 provider ID。
 // ---------------------------------------------------------------------------
 let timer = null;
+const siteSlots = new Map();
 
-async function server(input) {
+function idsIn(doc, field) {
+  const value = doc?.[field];
+  if (Array.isArray(value)) return value.map(x => typeof x === 'string' ? x : x?.id).filter(x => typeof x === 'string');
+  return value && typeof value === 'object' ? Object.keys(value) : [];
+}
+
+async function siteAtSlot(paths, slot) {
+  let pending = siteSlots.get(paths.base);
+  if (!pending) {
+    pending = (async () => {
+      const cfg = await readJson(paths.accounts, { accounts: [] });
+      validateConfig(cfg);
+      const saved = paths.auth ? await readJson(paths.auth, {}) : {};
+      const sites = siteAssignments(cfg.accounts, saved).sort((a, b) => a.providerId.localeCompare(b.providerId));
+      if (sites.length > 100) return [];
+      const existing = await readJson(paths.providers, null);
+      const groupIds = new Set(idsIn(existing, 'groups'));
+      const pluginDoc = await readJson(join(dirname(paths.base), 'plugin-providers.json'), []);
+      const ownsSpec = spec => spec === SOURCE || /magpie-newapi-checkin/i.test(String(spec ?? ''));
+      const pluginConflicts = new Set((Array.isArray(pluginDoc) ? pluginDoc : []).filter(p => !ownsSpec(p?.spec)).map(p => p?.id));
+      return sites.map(site => {
+        const id = siteProviderId(site);
+        return !groupIds.has(id) && !pluginConflicts.has(id) ? site : null;
+      });
+    })();
+    siteSlots.set(paths.base, pending);
+    pending.catch(() => { if (siteSlots.get(paths.base) === pending) siteSlots.delete(paths.base); });
+  }
+  const sites = await pending;
+  if (!Number.isInteger(slot) || slot < 0 || slot >= sites.length) return null;
+  return sites[slot];
+}
+
+async function server(input, options = {}, slot = 0) {
   const directory = typeof input?.directory === "string" && input.directory
     ? input.directory
     : join(process.env.HOME ?? "/root", ".config", "magpie");
   const paths = pathsOf(directory);
+  let site;
+  try { site = await siteAtSlot(paths, slot); } catch { return {}; }
+  if (!site) return {};
+  const providerId = siteProviderId(site);
   const hub = hubOf(paths);
-  const store = accountStore(paths, readJson);
+  const store = accountStore(paths, readJson, providerId);
   const io = { siteJson, fetchBalance, listTokens, readTokenKey, checkinStatus, authHeaders,
     oldProvider: async id => findProvider(await readJson(paths.providers, null), id),
     ledger: async id => (await readJson(paths.state, null))?.accounts?.[id],
     claim: (id, current) => manualCheckin(paths, id, current) };
   const bindings = createBindings(store, io);
   const { usage, checkin: nativeCheckin, temporary } = createUsage(bindings, io);
-  const routing = createRouting(bindings, temporary);
+  const routing = createRouting(bindings, temporary, providerId);
   if (!timer && input?.project?.id === "magpie") {
     timer = setInterval(() => { tick(paths); }, 60_000);
     timer.unref?.();
     setTimeout(() => { tick(paths); }, 5_000).unref?.();
-    log("已加载 NewAPI 2.0.0");
+    log("已加载 NewAPI 2.1.0（站点独立 provider）");
   }
   return {
     config: async cfg => {
       cfg.provider ??= {};
-      cfg.provider[PROVIDER] = { ...cfg.provider[PROVIDER], name: 'NewAPI',
+      const host = new URL(siteBase(site)).hostname;
+      const label = site.name && site.name !== host ? `${site.name} · ${host}` : host;
+      cfg.provider[providerId] = { ...cfg.provider[providerId], name: `${label} · ${identity(site).uid.slice(0, 6)}`,
         npm: '@ai-sdk/openai-compatible', api: '', models: {} };
     },
     auth: {
-      provider: PROVIDER,
+      provider: providerId,
+      single: true,
       same: sameAccount,
-      importFrom: '本机旧版站点清单（manager.mjs manifest，不含凭据）',
+      importFrom: '旧版 NewAPI 站点清单或聚合账号（仅迁入可核验的本站身份）',
       import: store.importSites,
-      methods: loginMethods(store, io),
+      methods: loginMethods(store, io, site, providerId),
       usage, checkin: nativeCheckin, loader: routing.loader,
     },
-    provider: { id: PROVIDER, models: routing.models },
-    tool: createTools(hub, paths),
+    provider: { id: providerId, models: routing.models },
+    ...(slot === 0 ? { tool: createTools(hub, paths) } : {}),
   };
 }
 
 export default { id: SOURCE, server };
 export const __test = {
+  server, siteAtSlot, siteProviderId, identity,
   accountDay, rewardOf, validateConfig, solveWafChallenge, releaseLease, readJson,
   writeJsonAtomic, runMagpie, siteJson, fetchBalance, listTokens, readTokenKey, revealKeys, findProvider, syncKey, setProviderKey, adoptCreatedTempProvider, liveProvider, hubOf, createTools,
   fetchTempQuota,

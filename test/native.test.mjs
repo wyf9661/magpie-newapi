@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import plugin, { __test as io } from '../index.mjs';
-import { accountStore, identity, manifest, manualOnly } from '../accounts.mjs';
+import { accountStore, identity, manifest, manualOnly, siteProviderId, siteAssignments } from '../accounts.mjs';
 
 function sample(n) {
   return { providerId: n ? 'site-' + n : 'anyrouter', siteUrl: 'https://s' + n + '.example/v1/',
@@ -25,18 +25,45 @@ async function setup(t) {
   return { directory, paths, cfg, hooks, store: accountStore(paths, io.readJson) };
 }
 
-test('one native provider, no management or keyless placeholder; no models before sign-in', async t => {
-  const { hooks } = await setup(t);
+test('each configured site has its own provider id and no aggregate NewAPI placeholder', async t => {
+  const { hooks, cfg } = await setup(t);
+  const first = [...cfg.accounts].sort((a, b) => a.providerId.localeCompare(b.providerId))[0];
+  const id = siteProviderId(first);
   const config = { provider: { other: { name: 'Keep' } } };
   await hooks.config(config);
-  assert.deepEqual(Object.keys(config.provider), ['other', 'newapi']);
-  assert.equal(config.provider.newapi.name, 'NewAPI');
+  assert.deepEqual(Object.keys(config.provider), ['other', id]);
+  assert.notEqual(config.provider[id].name, 'NewAPI');
   assert.equal(plugin.id, 'newapi-checkin');
-  assert.equal(hooks.provider.id, 'newapi');
-  assert.equal(hooks.auth.provider, 'newapi');
-  assert.notEqual(hooks.auth.single, true);
+  assert.equal(hooks.provider.id, id);
+  assert.equal(hooks.auth.provider, id);
+  assert.equal(hooks.auth.single, true);
   assert.ok(!hooks.auth.methods.some(m => m.keyless || m.label.includes('无需登录')));
   assert.deepEqual(await hooks.provider.models({}, {}), {});
+});
+
+test('the legacy newapi route ID remains bound only to its one verified site', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'legacy-provider-id-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const paths = io.pathsOf(directory);
+  const accounts = Array.from({ length: 3 }, (_, i) => sample(i + 1));
+  const target = accounts[1];
+  const old = { type: 'oauth', access: 'legacy-management-at', uid: identity(target).uid,
+    metadata: { source: 'newapi-checkin', siteUrl: target.siteUrl, userId: String(target.userId),
+      reference: false, legacyId: target.providerId, modelKey: 'sk-legacy-inference' } };
+  const assignments = siteAssignments(accounts, { newapi: old });
+  assert.equal(siteProviderId(assignments[1]), 'newapi');
+  assert.equal(siteProviderId(assignments[0]), accounts[0].providerId);
+  assert.equal(siteProviderId(assignments[2]), accounts[2].providerId);
+  await io.writeJsonAtomic(paths.accounts, { accounts });
+  await io.writeJsonAtomic(paths.auth, { newapi: old });
+  const context = await accountStore(paths, io.readJson, 'newapi').resolve(old);
+  assert.equal(context.site.providerId, target.providerId);
+  assert.equal(context.key, 'sk-legacy-inference');
+  assert.equal(context.routable, true);
+  const second = { ...old, uid: identity(accounts[2]).uid, metadata: { ...old.metadata,
+    siteUrl: accounts[2].siteUrl, userId: String(accounts[2].userId), legacyId: accounts[2].providerId } };
+  assert.throws(() => siteAssignments(accounts, { newapi: old, 'newapi#second': second }), /ambiguous/);
+  assert.throws(() => siteAssignments(accounts, { newapi: { ...old, uid: 'not-the-site' } }), /conflict/);
 });
 
 test('19-site manifest has no credentials; import and repeat preserve files, identities and manual check-in', async t => {
@@ -56,6 +83,7 @@ test('19-site manifest has no credentials; import and repeat preserve files, ide
     assert.equal(hooks.auth.same(record, next[(i + 1) % 19]), false);
     const resolved = await store.resolve(record);
     assert.equal(resolved.site.providerId, cfg.accounts[i].providerId);
+    assert.equal(record.provider, siteProviderId(cfg.accounts[i]));
     assert.equal(resolved.checkable, i !== 0);
     assert.equal(resolved.routable, false);
     assert.ok(!JSON.stringify(record).includes('fixture-'));

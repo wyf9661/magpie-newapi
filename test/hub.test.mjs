@@ -36,6 +36,9 @@ test('first add works with empty config; duplicate ids and bad json fail closed'
   const added = await hub.add(sample);
   assert.equal(added.sites[0].providerId, 'sample');
   assert.equal(added.sites[0].routeEnabled, true);
+  assert.equal((await api.readJson(paths.accounts)).accounts[0].nativeProvider, true);
+  assert.equal((await hub.ensure('sample', true)).action, 'native-provider');
+  assert.equal((await hub.reconcile('sample')).action, 'native-provider');
   await assert.rejects(() => hub.add(sample), /duplicate/);
   await assert.rejects(() => hub.add({ ...sample, providerId: 'not_magpie_id' }), /provider id/);
   await writeFile(paths.accounts, '{bad');

@@ -1,8 +1,12 @@
 import { createHash } from 'node:crypto';
 import { assertProviderId, siteBase, validateConfig } from './core.mjs';
 
-export const PROVIDER = 'newapi';
+export const LEGACY_PROVIDER = 'newapi';
 export const SOURCE = 'newapi-checkin';
+
+export function siteProviderId(site) {
+  return assertProviderId(site?.nativeProviderId ?? site?.providerId);
+}
 
 // Identity is independent of the display name, login method, key and host slot.
 export function identity(site) {
@@ -25,7 +29,8 @@ export function modelKey(value, management) {
 }
 
 export function sameAccount(a, b) {
-  return !!a?.uid && a.uid === b?.uid && a?.metadata?.source === SOURCE && b?.metadata?.source === SOURCE;
+  return !!a?.uid && a.uid === b?.uid && a?.metadata?.source === SOURCE && b?.metadata?.source === SOURCE &&
+    a?.metadata?.providerId === b?.metadata?.providerId;
 }
 
 export function manualOnly(site) {
@@ -49,9 +54,41 @@ function existing(cfg, uid) {
   return matches[0];
 }
 
+// A single, identity-verified legacy subscription may keep its old provider
+// ID so existing routed model references still point at that same site.
+export function siteAssignments(sites, saved = {}) {
+  const byUid = new Map();
+  for (const site of sites) {
+    const uid = identity(site).uid;
+    if (byUid.has(uid)) throw new Error('duplicate site identity');
+    byUid.set(uid, site);
+  }
+  const legacy = Object.entries(saved).filter(([key]) => key === LEGACY_PROVIDER || key.startsWith(LEGACY_PROVIDER + '#'));
+  if (legacy.some(([, value]) => value?.metadata?.source !== SOURCE)) throw new Error('legacy provider binding conflict');
+  if (legacy.length > 1) throw new Error('ambiguous legacy provider accounts');
+  let aliasUid = null;
+  if (legacy.length === 1) {
+    const [key, value] = legacy[0];
+    let metadataUid;
+    try { metadataUid = identity(value.metadata).uid; } catch { throw new Error('invalid legacy provider identity'); }
+    if (value.uid !== metadataUid || (value.metadata.reference === true && value.access !== `local:${metadataUid}`)) {
+      throw new Error('legacy provider identity conflict');
+    }
+    const site = byUid.get(metadataUid);
+    if (!site || (value.metadata.legacyId && value.metadata.legacyId !== site.providerId)) {
+      throw new Error('legacy provider site is not uniquely configured');
+    }
+    aliasUid = metadataUid;
+  }
+  const assigned = sites.map(site => ({ ...site, nativeProviderId: identity(site).uid === aliasUid ? LEGACY_PROVIDER : site.providerId }));
+  if (new Set(assigned.map(siteProviderId)).size !== assigned.length) throw new Error('site provider ID conflict');
+  return assigned;
+}
+
 export function signInRecord(site, { key, tokenId, legacyId, reference = false } = {}) {
   const { uid, accountId } = identity(site);
-  const metadata = { source: SOURCE, siteUrl: siteBase(site), userId: String(site.userId), reference };
+  const provider = siteProviderId(site);
+  const metadata = { source: SOURCE, providerId: provider, siteUrl: siteBase(site), userId: String(site.userId), reference };
   if (legacyId) metadata.legacyId = assertProviderId(legacyId);
   if (tokenId != null) metadata.tokenId = String(tokenId);
   if (key != null) {
@@ -59,11 +96,11 @@ export function signInRecord(site, { key, tokenId, legacyId, reference = false }
     if (!metadata.modelKey) throw new Error('invalid inference key');
   }
   if (!reference && !site.accessToken) throw new Error('missing management credential');
-  return { type: 'success', accountId, uid, refresh: '', expires: 0,
+  return { type: 'success', provider, accountId, uid, refresh: '', expires: 0,
     access: reference ? `local:${uid}` : site.accessToken, metadata };
 }
 
-export function accountStore(paths, readJson) {
+export function accountStore(paths, readJson, expectedProviderId) {
   async function config() {
     const cfg = await readJson(paths.accounts, { accounts: [] });
     validateConfig(cfg);
@@ -77,18 +114,38 @@ export function accountStore(paths, readJson) {
     }
     const cfg = await config();
     const legacy = existing(cfg, auth.uid);
-    if ((m.legacyId && legacy?.providerId !== m.legacyId) || (m.reference && (!m.legacyId || auth.access !== `local:${auth.uid}`))) {
-      throw new Error('legacy site binding changed');
+    const saved = paths.auth ? await readJson(paths.auth, {}) : {};
+    const assigned = legacy && siteAssignments(cfg.accounts, saved).find(a => identity(a).uid === auth.uid);
+    const providerId = assigned && siteProviderId(assigned);
+    const oldUnscoped = m.providerId == null && providerId === LEGACY_PROVIDER;
+    if (!legacy || !assigned || (m.providerId !== providerId && !oldUnscoped) ||
+        (expectedProviderId && providerId !== expectedProviderId) ||
+        (m.legacyId && legacy.providerId !== m.legacyId) ||
+        (m.reference && (!m.legacyId || auth.access !== `local:${auth.uid}`))) {
+      throw new Error('site binding changed');
     }
-    const pid = legacy?.providerId ?? `native-${auth.uid}`;
-    if (!legacy && cfg.accounts.some(a => a.providerId === pid)) throw new Error('site id conflict');
-    const site = { ...legacy, siteUrl: siteBase(m), userId: String(m.userId), providerId: pid,
-      name: legacy?.name || identity(m).accountId, accessToken: m.reference ? legacy.accessToken : auth.access };
+    const site = { ...assigned, siteUrl: siteBase(m), userId: String(m.userId),
+      name: legacy.name || identity(m).accountId, accessToken: m.reference ? legacy.accessToken : auth.access };
     validateConfig({ accounts: [site] });
     const key = m.reference ? null : modelKey(m.modelKey, site.accessToken);
     const enabled = cfg.enabled !== false && !cfg.dryRun && site.enabled !== false;
     return { cfg, site, uid: auth.uid, enabled, key, routable: !!key && enabled && site.routeEnabled !== false,
       checkable: enabled && !manualOnly(site) };
+  }
+
+  async function previousTokenId(uid, providerId) {
+    if (!paths.auth) return undefined;
+    const cfg = await config();
+    const saved = await readJson(paths.auth, {});
+    const assigned = siteAssignments(cfg.accounts, saved).find(site => identity(site).uid === uid);
+    if (!assigned || siteProviderId(assigned) !== providerId) return undefined;
+    const matches = Object.entries(saved).filter(([key, value]) => {
+      if (!(key === providerId || key.startsWith(providerId + '#')) || value?.metadata?.source !== SOURCE) return false;
+      if (value.metadata.providerId !== providerId && !(providerId === LEGACY_PROVIDER && value.metadata.providerId == null)) return false;
+      try { return value.uid === uid && identity(value.metadata).uid === uid; } catch { return false; }
+    });
+    return matches.length === 1 && typeof matches[0][1]?.metadata?.tokenId === 'string'
+      ? matches[0][1].metadata.tokenId : undefined;
   }
 
   // Accept only the exact, locally generated manifest. Never accept a file's
@@ -101,16 +158,21 @@ export function accountStore(paths, readJson) {
       // Magpie replaces a matching login on import. Never downgrade a user
       // who has already signed in explicitly to a local reference.
       const saved = paths.auth ? await readJson(paths.auth, {}) : {};
+      const assigned = siteAssignments(cfg.accounts, saved);
       const signedIn = new Set(Object.entries(saved)
-        .filter(([k, v]) => (k === PROVIDER || k.startsWith(PROVIDER + '#')) &&
-          v?.metadata?.source === SOURCE && !v.metadata.reference).map(([, v]) => v.uid));
-      return cfg.accounts.map(a => signedIn.has(identity(a).uid)
-        ? { type: 'failed', error: '已单独登录，保留当前账号。' }
-        : signInRecord(a, { reference: true, legacyId: a.providerId }));
+        .filter(([, value]) => value?.metadata?.source === SOURCE && typeof value.metadata.providerId === 'string')
+        .map(([, value]) => value.metadata.providerId));
+      return assigned.map(site => {
+        const target = siteProviderId(site);
+        if (signedIn.has(target) || target === LEGACY_PROVIDER && Object.keys(saved).some(key => key === LEGACY_PROVIDER || key.startsWith(LEGACY_PROVIDER + '#'))) {
+          return { type: 'failed', provider: target, accountId: identity(site).accountId, error: '该站点已有登录，保留当前账号；如需换号请从供应商行重新登录。' };
+        }
+        return signInRecord(site, { reference: true, legacyId: site.providerId });
+      });
     } catch {
       return [{ type: 'failed', error: '站点清单无效或配置已变更，请重新生成清单。' }];
     }
   }
 
-  return { resolve, importSites, config, legacy: async uid => existing(await config(), uid) };
+  return { resolve, importSites, config, previousTokenId, legacy: async uid => existing(await config(), uid) };
 }

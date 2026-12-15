@@ -1,5 +1,5 @@
 import { constants, createPublicKey, publicEncrypt } from 'node:crypto';
-import { identity, modelKey, signInRecord } from './accounts.mjs';
+import { identity, modelKey, signInRecord, siteProviderId } from './accounts.mjs';
 import { siteBase, validateConfig } from './core.mjs';
 
 // Only local, fixed explanations may cross the host's error/log boundary.
@@ -10,10 +10,8 @@ const tokenIdOK = v => /^[A-Za-z0-9_-]{1,128}$/.test(v);
 const validId = id => (typeof id === 'string' || Number.isSafeInteger(id)) && /^[1-9][0-9]{0,19}$/.test(id);
 const validAT = v => typeof v === 'string' && /^[\x21-\x7e]{1,4096}$/.test(v) && !/^sk-/i.test(v);
 const ok = r => r.status >= 200 && r.status < 300 && r.data?.success === true;
-const tokenPrompt = { type: 'text', key: 'tokenId', message: '已有模型令牌 ID（只有一个可留空）',
+const tokenPrompt = { type: 'text', key: 'tokenId', message: '已有模型令牌 ID（重新登录可沿用本站已验证的令牌）',
   validate: v => !text(v) || tokenIdOK(text(v)) ? undefined : '令牌 ID 格式不正确' };
-const sitePrompt = { type: 'text', key: 'siteUrl', message: 'NewAPI 站点地址（HTTPS）', placeholder: 'https://api.example.com',
-  validate: v => { try { siteBase({ siteUrl: text(v) }); } catch { return '请输入有效的 HTTPS 站点地址'; } } };
 const hidden = (key, message) => ({ type: 'password', key, message, validate: v => v ? undefined : '不能为空' });
 const failed = e => ({ type: 'failed', error: e instanceof LoginError ? e.message : '站点请求或配置异常，未保存账号。' });
 
@@ -66,22 +64,24 @@ export async function syncExisting(io, site, { tokenId, signal } = {}) {
   return { key, tokenId: id, balance };
 }
 
-export function loginMethods(store, io) {
+export function loginMethods(store, io, fixedSite, providerId = siteProviderId(fixedSite)) {
   async function login(kind, inputs, signal) {
     try {
       signal?.throwIfAborted();
       const cfg = await store.config();
       if (cfg.enabled === false || cfg.dryRun) fail('插件已停用或处于试运行模式。');
-      const site = { siteUrl: siteBase({ siteUrl: text(inputs.siteUrl) }) };
-      const tokenId = text(inputs.tokenId) || undefined;
+      if (!fixedSite || siteProviderId(fixedSite) !== providerId) fail('站点配置已变化，请刷新供应商列表。');
+      const site = { ...fixedSite, siteUrl: siteBase(fixedSite), userId: String(fixedSite.userId) };
+      const tokenId = text(inputs.tokenId) || text(fixedSite.tokenId) ||
+        await store.previousTokenId(identity(fixedSite).uid, providerId);
       if (tokenId && !tokenIdOK(tokenId)) fail('令牌 ID 格式不正确。');
       const login = kind === 'password' ? await passwordLogin(io, site, inputs, signal)
         : { userId: text(inputs.userId), accessToken: text(inputs.accessToken) };
-      if (!validId(login.userId) || !validAT(login.accessToken)) fail('请填写管理 AT 和正确的用户 ID，不能用模型 key 登录。');
+      if (!validId(login.userId) || String(login.userId) !== site.userId || !validAT(login.accessToken)) fail('用户 ID 必须与此站点供应商绑定一致；AT 必须是系统访问令牌。');
       Object.assign(site, login);
       const legacy = await store.legacy(identity(site).uid);
-      if (legacy?.enabled === false) fail('该站点已停用。');
-      const account = { providerId: 'login', ...legacy, ...site };
+      if (!legacy || legacy.providerId !== fixedSite.providerId || legacy.enabled === false) fail('该站点配置不存在或已停用。');
+      const account = { ...legacy, ...site };
       validateConfig({ accounts: [account] });
       const selected = await syncExisting(io, account, { tokenId, signal });
       signal?.throwIfAborted();
@@ -92,7 +92,7 @@ export function loginMethods(store, io) {
   // The host's automatic callback stores only the explicitly constructed result,
   // never the prompt answers (including on hosts that merged API inputs).
   function method(kind, label, prompts) {
-    return { type: 'oauth', label, prompts: [sitePrompt, ...prompts, tokenPrompt],
+    return { type: 'oauth', label, prompts: [...prompts, tokenPrompt],
       authorize: async (inputs = {}) => ({ method: 'auto', url: '', instructions: '正在核对账号和已有模型令牌…',
         callback: async (_code, { signal } = {}) => login(kind, inputs, signal) }) };
   }
@@ -102,7 +102,7 @@ export function loginMethods(store, io) {
       hidden('password', '站点密码（仅本次登录使用）'),
     ]),
     method('at', 'AT + 用户 ID 登录', [hidden('accessToken', '系统访问令牌 AT（非模型 key）'),
-      { type: 'text', key: 'userId', message: '用户 ID', validate: v => validId(text(v)) ? undefined : '请输入有效的数字用户 ID' },
+      { type: 'text', key: 'userId', message: '绑定的站点用户 ID', validate: v => validId(text(v)) ? undefined : '请输入有效的数字用户 ID' },
     ]),
   ];
 }

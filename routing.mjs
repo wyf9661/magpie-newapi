@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { siteBase } from './core.mjs';
-import { PROVIDER } from './accounts.mjs';
 
 const SDK = '@ai-sdk/openai-compatible';
 const ENDPOINTS = new Set(['/chat/completions', '/responses', '/responses/compact', '/embeddings', '/messages', '/messages/count_tokens']);
@@ -9,7 +8,7 @@ const unavailable = () => new Error('该账号未提供此模型或当前不可�
 const baseOf = context => `${siteBase(context.site)}/v1`;
 const fingerprint = context => createHash('sha256').update(context.key).digest('hex');
 
-export function catalog(rows, context) {
+export function catalog(rows, context, providerId) {
   if (!Array.isArray(rows)) throw unavailable();
   const models = new Map();
   for (const row of rows) {
@@ -17,16 +16,16 @@ export function catalog(rows, context) {
     if (typeof id !== 'string' || !id || id.length > 256 || /[\s\p{Cc}\p{Cf}?#\\]/u.test(id) ||
         Object.hasOwn(Object.prototype, id) || /^(?:sk-|nap_|(?:plugin:)?newapi\/)/i.test(id) ||
         (context.key && id.includes(context.key.slice(3))) || id.includes(context.site.accessToken)) continue;
-    // The host merges by raw id, not by endpoint. No site URL or key goes
-    // into the merged record: the loader supplies the selected site's URL.
-    models.set(id, { id, name: id, providerID: PROVIDER, api: { id, npm: SDK }, status: 'active' });
+    // Model IDs stay bare within this site's provider; no site URL or key
+    // enters the model record, and the loader supplies this site's endpoint.
+    models.set(id, { id, name: id, providerID: providerId, api: { id, npm: SDK }, status: 'active' });
   }
   return models;
 }
 
-// Magpie may keep a loader across many listings. Only the currently signed-in
-// account's successful directory may authorize a request, never the merged one.
-export function createRouting(store, temporary) {
+// Magpie may keep a loader across listings. Only this signed-in site's
+// successful directory may authorize a request.
+export function createRouting(store, temporary, providerId) {
   const cache = new Map();
   function current(context) {
     if (!context.routable) return null;
@@ -59,7 +58,7 @@ export function createRouting(store, temporary) {
       if (!response.ok) throw unavailable();
       const doc = await response.json();
       if (doc?.success === false || doc?.error) throw unavailable();
-      const models = catalog(doc?.data ?? doc?.models ?? doc, context);
+      const models = catalog(doc?.data ?? doc?.models ?? doc, context, providerId);
       if (cache.get(context.uid) !== entry || signal?.aborted) throw unavailable();
       entry.models = models;
       entry.until = Date.now() + TTL;

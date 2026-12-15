@@ -13,13 +13,17 @@ const site = id => ({ providerId: id, name: 'Site ' + id, siteUrl: 'https://' + 
 const signed = a => signInRecord(a, { key: 'local-model-' + a.providerId, tokenId: 5 });
 const field = (card, name) => card.windows.find(w => w.name === name)?.display;
 
-async function setup(t, accounts = []) {
+async function setup(t, accounts = [site('a')], saved = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'newapi-account-'));
   const paths = io.pathsOf(directory);
   const cfg = { accounts, schedule: { time: '00:00', timeZone: 'Asia/Shanghai' } };
   const save = () => io.writeJsonAtomic(paths.accounts, cfg);
   await save();
-  const hooks = await plugin.server({ directory });
+  if (Object.keys(saved).length) await io.writeJsonAtomic(paths.auth, saved);
+  const sorted = [...accounts].sort((a, b) => a.providerId.localeCompare(b.providerId));
+  const hooks = await Promise.all(sorted.map((_, slot) => plugin.server({ directory }, {}, slot)));
+  const byId = new Map(hooks.filter(h => h.auth).map(h => [h.auth.provider, h]));
+  const hookFor = auth => byId.get(auth?.metadata?.providerId ?? auth?.provider) ?? byId.get(auth?.provider);
   const calls = [];
   const mocks = {};
   const original = globalThis.fetch;
@@ -37,15 +41,16 @@ async function setup(t, accounts = []) {
     if (path === '/api/token/') return ok([{ id: 5, status: 1, user_id: 42 }]);
     if (path === '/api/token/5/key') return ok({ key: 'local-model-' + id });
     if (path === '/v1/models') return ok([{ id: 'common' }, { id: 'only-' + id }, 'common', 'newapi/bad', '__proto__',
-      'local-management-' + id, 'sk-local-model-' + id, 'line\nbreak']);
+      'local-management-' + id, 'sk-local-model-' + id, 'line\\nbreak']);
     if (path === '/v1/chat/completions') return new Response(null, { status: 204 });
     throw new Error('unhandled offline fixture');
   };
-  const list = (auth, refresh = false) => hooks.provider.models({}, { auth, refresh });
-  const card = async auth => hooks.auth.usage(async () => auth, { models: await list(auth) });
-  const claim = auth => hooks.auth.checkin(async () => auth);
-  const refs = () => hooks.auth.import([JSON.stringify(manifest(cfg))]);
-  return { hooks, cfg, save, paths, calls, mocks, list, card, claim, refs };
+  const list = (auth, refresh = false) => hookFor(auth).provider.models({}, { auth, refresh });
+  const card = async auth => hookFor(auth).auth.usage(async () => auth, { models: await list(auth) });
+  const claim = auth => hookFor(auth).auth.checkin(async () => auth);
+  const loader = auth => hookFor(auth).auth.loader(async () => auth);
+  const refs = () => hooks.find(h => h.auth)?.auth.import([JSON.stringify(manifest(cfg))]);
+  return { hooks, hookFor, cfg, save, paths, calls, mocks, list, card, claim, loader, refs };
 }
 
 // No external transport, no prompts: exercise only the plugin's dispatch decision.
@@ -76,18 +81,21 @@ test('separate balances, usage, rewards, grants and bonus; reads do not submit o
 test('manual-only and disabled stay closed through native hook, legacy manual and scheduled paths', async t => {
   const a = { ...site('anyrouter'), checkinEnabled: false, checkinTime: '00:00', routeEnabled: true, tempQuota: true };
   const b = { ...site('b'), checkinEnabled: false, checkinTime: '00:00' };
-  const { hooks, claim, list, paths, calls, mocks, save, cfg, card, refs } = await setup(t, [a, b]);
+  const alias = { ...site('alias'), siteUrl: 'https://anyrouter.top', checkinEnabled: false };
+  const c = { ...site('c'), checkinEnabled: false };
+  const { claim, list, paths, calls, mocks, save, cfg, card, refs } = await setup(t, [a, b, alias, c]);
   const records = await refs();
+  const anyRef = records.find(auth => auth.metadata.providerId === 'anyrouter');
   for (const auth of records) assert.equal((await claim(auth)).outcome, 'inactive');
   assert.equal((await io.manualCheckin(paths, 'anyrouter')).code, 'disabled');
   a.checkinEnabled = true; await save();
   await io.pollAccountCheckins(paths);
-  assert.equal((await claim(records[0])).outcome, 'inactive');
-  assert.equal((await claim(signed({ ...site('alias'), siteUrl: 'https://anyrouter.top' }))).outcome, 'inactive');
+  assert.equal((await claim(anyRef)).outcome, 'inactive');
+  assert.equal((await claim(signed(alias))).outcome, 'inactive');
   assert.equal(calls.length, 0);
   mocks['/api/user/checkin'] = () => ok({ checked_in_today: false,
     grants: { available: 250000, records: [{ available: 250000, expires_at: expires }] } });
-  const manualCard = await card(records[0]);
+  const manualCard = await card(anyRef);
   assert.equal(field(manualCard, '签到'), '今日未签 · 手动');
   assert.equal(field(manualCard, '临时额度'), '$0.50');
   const manualModels = await list(signed(a));
@@ -103,7 +111,8 @@ test('manual-only and disabled stay closed through native hook, legacy manual an
 
 test('shared lock and per-account claims make host, manual and legacy scheduling idempotent', async t => {
   const a = { ...site('a'), checkinTime: '00:00' };
-  const { claim, refs, paths, calls } = await setup(t, [a]);
+  const bSite = site('b');
+  const { claim, refs, paths, calls } = await setup(t, [a, bSite]);
   const [ref] = await refs();
   const prior = { providerId: 'untouched', outcome: 'already' };
   await io.writeJsonAtomic(paths.history, { records: [prior] });
@@ -120,7 +129,7 @@ test('shared lock and per-account claims make host, manual and legacy scheduling
   assert.equal((await claim(b)).outcome, 'done');
   const { records } = await io.readJson(paths.history);
   assert.deepEqual(records[0], prior);
-  assert.deepEqual(records.slice(1).map(i => i.providerId), ['a', 'native-' + b.uid]);
+  assert.deepEqual(records.slice(1).map(i => i.providerId), ['a', 'b']);
   assert.ok(records.slice(1).every(i => i.source === 'native'));
   assert.equal((await readdir(paths.claims)).length, 2);
   assert.equal(calls.filter(c => c.method === 'POST').length, 2);
@@ -146,14 +155,14 @@ test('identity failure, unknown status and verification challenge never submit, 
   assert.doesNotMatch(await readFile(paths.history, 'utf8'), /local-management/);
 });
 
-test('merged directory never authorizes a different site; cache, headers and destinations are isolated', async t => {
-  const { hooks, list, calls, mocks } = await setup(t);
+test('independent site catalogs reject another provider’s models; cache, headers and destinations are isolated', async t => {
+  const { list, loader, calls, mocks } = await setup(t, [site('a'), site('b')]);
   let a = signed(site('a'));
   const b = signed(site('b'));
   const [one, two] = await Promise.all([list(a), list(b)]);
   assert.deepEqual(Object.keys(one), ['common', 'only-a']); assert.deepEqual(Object.keys(two), ['common', 'only-b']);
   assert.doesNotMatch(JSON.stringify([one, two]), /local-|https|newapi\//);
-  const left = await hooks.auth.loader(async () => a), right = await hooks.auth.loader(async () => b);
+  const left = await loader(a), right = await loader(b);
   assert.equal(left.baseURL, 'https://a.example/v1'); assert.equal(right.baseURL, 'https://b.example/v1');
   await Promise.all([dispatch(left, 'common'), dispatch(right, 'common'), dispatch(right, 'only-b')]);
   await assert.rejects(dispatch(left, 'only-b')); await assert.rejects(dispatch(right, 'only-a'));
@@ -173,7 +182,7 @@ test('merged directory never authorizes a different site; cache, headers and des
 
 test('legacy reference: unique key in memory, no key copied from provider or exposed on ambiguous refresh', async t => {
   const a = site('a');
-  const { refs, list, hooks, card, mocks, calls, paths, save } = await setup(t, [a]);
+  const { refs, list, loader, card, mocks, calls, paths, save } = await setup(t, [a]);
   const [ref] = await refs();
   const provider = { id: 'a', chat: a.siteUrl + '/v1', key: 'sk-wrong-key' };
   await io.writeJsonAtomic(paths.providers, { providers: [provider] });
@@ -181,32 +190,32 @@ test('legacy reference: unique key in memory, no key copied from provider or exp
   assert.ok(!calls.some(c => c.path === '/v1/models'));
   provider.key = 'sk-local-model-a'; await io.writeJsonAtomic(paths.providers, { providers: [provider] });
   assert.deepEqual(Object.keys(await list(ref, true)), ['common', 'only-a']);
-  const loader = await hooks.auth.loader(async () => ref);
-  await dispatch(loader, 'only-a');
+  const siteLoader = await loader(ref);
+  await dispatch(siteLoader, 'only-a');
   mocks['/api/token/'] = () => ok([{ id: 5, status: 1 }, { id: 6, status: 1 }]);
   mocks['/api/user/models'] = () => ok(['not-routable']);
   calls.length = 0;
-  assert.deepEqual(await list(ref, true), {}); await assert.rejects(dispatch(loader, 'only-a'));
+  assert.deepEqual(await list(ref, true), {}); await assert.rejects(dispatch(siteLoader, 'only-a'));
   assert.match(field(await card(ref), '模型'), /待绑定.*not-routable/);
   assert.ok(!calls.some(c => c.method === 'POST'));
   assert.doesNotMatch(JSON.stringify(ref), /local-/);
   assert.deepEqual(await io.readJson(paths.providers), { providers: [provider] });
   a.userId = '43'; await save();
-  assert.deepEqual(await list(ref), {}); await assert.rejects(dispatch(loader, 'common'));
+  assert.deepEqual(await list(ref), {}); await assert.rejects(dispatch(siteLoader, 'common'));
 });
 
 test('temporary balance enforces threshold and expiry during listing and after loader is cached', async t => {
   const a = { ...site('a'), tempQuota: true, tempQuotaMinUsd: 0.5 };
-  const { list, hooks, mocks, calls, save } = await setup(t, [a]);
+  const { list, loader, mocks, calls, save } = await setup(t, [a]);
   let available = 250000, expiry = expires;
   mocks['/api/user/checkin'] = () => ok({ grants: { available, records: [{ available, expires_at: expiry }] } });
   const auth = signed(a);
   assert.equal(Object.keys(await list(auth)).length, 2);
-  const loader = await hooks.auth.loader(async () => auth);
-  available--; await assert.rejects(dispatch(loader, 'common'));
+  const siteLoader = await loader(auth);
+  available--; await assert.rejects(dispatch(siteLoader, 'common'));
   available++; expiry = 1;
-  assert.deepEqual(await list(auth), {}); await assert.rejects(dispatch(loader, 'common'));
+  assert.deepEqual(await list(auth), {}); await assert.rejects(dispatch(siteLoader, 'common'));
   a.routeEnabled = false; await save();
-  assert.deepEqual(await list(auth), {}); await assert.rejects(dispatch(loader, 'common'));
+  assert.deepEqual(await list(auth), {}); await assert.rejects(dispatch(siteLoader, 'common'));
   assert.ok(calls.every(c => c.method === 'GET'));
 });

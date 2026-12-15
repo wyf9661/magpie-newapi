@@ -5,7 +5,7 @@ import { mkdtemp, rm, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import plugin, { __test as io } from '../index.mjs';
-import { accountStore, modelKey } from '../accounts.mjs';
+import { accountStore, modelKey, signInRecord, siteProviderId } from '../accounts.mjs';
 
 const siteUrl = 'https://a.example/team/v1/';
 const accessToken = 'nap_local-fixture';
@@ -20,9 +20,11 @@ async function setup(t) {
   const directory = await mkdtemp(join(tmpdir(), 'newapi-login-'));
   const original = globalThis.fetch;
   t.after(async () => { globalThis.fetch = original; await rm(directory, { recursive: true, force: true }); });
+  const paths = io.pathsOf(directory);
+  const site = { providerId: 'a', name: 'A', siteUrl: 'https://a.example/team', userId: '42', accessToken: 'nap_management-fixture' };
+  await io.writeJsonAtomic(paths.accounts, { accounts: [site] });
   const { auth } = await plugin.server({ directory });
   const calls = [];
-  const paths = io.pathsOf(directory);
   const options = {};
   globalThis.fetch = async (url, init) => {
     const u = new URL(url);
@@ -48,15 +50,16 @@ async function setup(t) {
     }
     return result;
   }
-  return { auth, calls, options, paths, login, directory, store: accountStore(paths, io.readJson) };
+  return { auth, calls, options, paths, login, directory, site, store: accountStore(paths, io.readJson) };
 }
 
 test('masked login methods use the same identity; only selected existing key and AT persist', async t => {
-  const { auth, login, calls, directory, store } = await setup(t);
+  const { auth, login, calls, directory, store, site } = await setup(t);
   assert.equal(auth.methods.length, 2);
   for (const m of auth.methods) assert.equal(m.prompts.filter(p => p.type === 'password').length, 1);
   const a = await login(pwd);
   assert.equal(a.type, 'success');
+  assert.equal(a.provider, siteProviderId(site));
   assert.deepEqual(calls.map(c => c.init.method), ['GET', 'POST', 'GET', 'GET', 'POST']);
   assert.ok(calls.every(c => c.init.redirect === 'error' && c.u.origin === 'https://a.example' && c.u.pathname.startsWith('/team/api/')));
   assert.equal(JSON.parse(calls[1].init.body).password, pass);
@@ -68,7 +71,7 @@ test('masked login methods use the same identity; only selected existing key and
   assert.equal(b.access, accessToken);
   assert.equal(auth.same(a, b), true);
   assert.deepEqual(calls.map(c => c.path), ['/api/user/self', '/api/token/', '/api/token/5/key']);
-  assert.deepEqual(await readdir(directory), []);
+  assert.deepEqual(await readdir(directory), ['newapi-checkin']);
   const restored = await store.resolve(JSON.parse(JSON.stringify(b)));
   assert.equal(restored.site.siteUrl, 'https://a.example/team');
   assert.equal(restored.key, b.metadata.modelKey);
@@ -125,6 +128,17 @@ test('ambiguity across pages never reads any key; explicit token ID reads only t
   }
 });
 
+test('re-login reuses only the same site account’s previously verified token ID', async t => {
+  const { login, calls, options, paths, site } = await setup(t);
+  const previous = signInRecord(site, { key: inference, tokenId: '5' });
+  await io.writeJsonAtomic(paths.auth, { [previous.provider]: previous });
+  options.tokens = page => json({ page, total: 2, page_size: 1, items: [{ id: page + 3, status: 1, user_id: 42 }] });
+  const result = await login(at);
+  assert.equal(result.type, 'success');
+  assert.equal(result.metadata.tokenId, '5');
+  assert.deepEqual(calls.filter(c => c.path.includes('/key')).map(c => c.path), ['/api/token/5/key']);
+});
+
 test('reject management tokens, mismatched key response, masks and invalid inputs without side effects', async t => {
   const { login, calls, options, paths } = await setup(t);
   assert.equal(modelKey('sk-legacy-fixture', 'legacy-fixture'), null);
@@ -134,8 +148,7 @@ test('reject management tokens, mismatched key response, masks and invalid input
   }
   options.key = () => json({ id: 9, key: inference });
   assert.equal((await login(at)).type, 'failed');
-  for (const patch of [{ siteUrl: 'http://a.example' }, { siteUrl: 'https://x:y@a.example' }, { siteUrl: 'https://a.example?query=1' },
-    { accessToken: 'sk-invalid' }, { tokenId: '../5' }, { userId: '0' }, { userId: '' }]) {
+  for (const patch of [{ accessToken: 'sk-invalid' }, { tokenId: '../5' }, { userId: '0' }, { userId: '' }, { userId: '43' }]) {
     assert.equal((await login({ ...at, ...patch })).type, 'failed');
     assert.equal(calls.length, 0);
   }

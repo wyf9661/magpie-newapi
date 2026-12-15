@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { __test as io } from '../index.mjs';
-import { manifest } from '../accounts.mjs';
+import { manifest, identity, siteProviderId } from '../accounts.mjs';
 
 const host = resolve(process.argv[2]);
 const directory = await mkdtemp(join(tmpdir(), 'magpie-newapi-rpc-'));
@@ -17,9 +17,17 @@ const authPath = join(directory, 'plugin-auth.json');
 const paths = io.pathsOf(directory);
 const preload = join(directory, 'offline.mjs');
 const cfg = { accounts: Array.from({ length: 19 }, (_, i) => ({
-  providerId: i ? `s-${i}` : 'anyrouter', userId: '23', siteUrl: `https://s${i}.example`,
+  providerId: i ? `s-${i}` : 'anyrouter', userId: i === 1 || i === 2 ? '42' : '23',
+  siteUrl: i === 1 ? 'https://a.example' : i === 2 ? 'https://b.example' : `https://s${i}.example`,
+  name: i === 1 ? 'Caroline Site' : `Site ${i}`,
   accessToken: `fixture-${i}`, checkinEnabled: i !== 0, noticeEnabled: false,
 })), dryRun: true };
+const caroline = cfg.accounts[1];
+const carolineUid = identity(caroline).uid;
+const oldCaroline = { type: 'oauth', refresh: '', access: 'old-management-a', expires: 0,
+  accountId: 'Caroline Site', uid: carolineUid,
+  metadata: { source: 'newapi-checkin', siteUrl: caroline.siteUrl, userId: '42', reference: false,
+    legacyId: caroline.providerId, tokenId: '5', modelKey: 'sk-inference-a' } };
 let child;
 const events = [];
 const pending = new Map();
@@ -38,7 +46,9 @@ function rpc(method, params = {}) {
 }
 try {
   await io.writeJsonAtomic(paths.accounts, cfg);
-  await io.writeJsonAtomic(authPath, { 'newapi-checkin': { type: 'api', key: 'newapi-checkin' }, other: { type: 'api', key: 'fixture' } });
+  await io.writeJsonAtomic(paths.providers, { providers: [{ id: 'site-1' }], groups: [{ id: 'auto-existing', members: ['site-1/foo'] }] });
+  await io.writeJsonAtomic(authPath, { newapi: oldCaroline,
+    'newapi-checkin': { type: 'api', key: 'newapi-checkin' }, other: { type: 'api', key: 'fixture' } });
   await writeFile(preload, `globalThis.fetch = async (url, init) => {
     const u = new URL(url);
     const ok = data => Response.json({ success: true, data });
@@ -47,12 +57,12 @@ try {
     if (u.pathname === '/api/user/login') return ok({ user: { id: 42 }, access_token: 'fixture-management' });
     if (u.pathname === '/api/user/self') return ok({ id: 42, quota: u.host === 'a.example' ? 500000 : 1000000 });
     if (u.pathname === '/api/token/') return ok([{ id: 5, status: 1 }]);
-    if (u.pathname === '/api/token/5/key') return ok({ key: 'fixture-inference-' + u.host[0] });
+    if (u.pathname === '/api/token/5/key') return ok({ key: 'sk-inference-' + u.host[0] });
     if (u.pathname === '/api/user/checkin') return ok({ checked_in_today: u.host === 'a.example',
       active_bonus: { status: 'active', remaining_amount: 250000, expire_at: Math.floor(Date.now() / 1000) + 3600 } });
     if (u.pathname === '/v1/models' || u.pathname === '/v1/chat/completions') {
       const h = new Headers(init.headers);
-      if (h.get('authorization') !== 'Bearer sk-' + 'fixture-' + 'inference-' + u.host[0] || h.has('new-api-user') || h.has('cookie')) throw new Error('auth scope');
+      if (h.get('authorization') !== 'Bearer sk-inference-' + u.host[0] || h.has('new-api-user') || h.has('cookie')) throw new Error('auth scope');
       if (u.pathname === '/v1/models') return ok(['shared', 'only-' + u.host[0], 'newapi/duplicate']);
       return new Response(null, { status: 204 });
     }
@@ -69,53 +79,71 @@ try {
     pending.delete(msg.id);
   });
   const init = await rpc('init', { directory, authPath, plugins: [{ target, spec: 'local-test' }] });
-  assert.deepEqual(init.plugins[0].provides, ['newapi']);
+  const ids = cfg.accounts.map(a => a === caroline ? 'newapi' : siteProviderId(a)).sort();
+  assert.deepEqual(init.plugins[0].provides, ids);
+  assert.ok(!init.plugins[0].provides.includes('newapi-checkin'));
+  await io.writeJsonAtomic(paths.accounts, { ...cfg, dryRun: false });
   const provider = 'newapi';
-  const [before] = await rpc('providers');
-  assert.equal(before.signedIn, false);
-  assert.equal(before.name, 'NewAPI');
-  assert.equal(before.single, false);
+  const rowsBefore = await rpc('providers');
+  const before = rowsBefore.find(p => p.id === provider);
+  assert.ok(before.signedIn);
+  assert.match(before.name, /Caroline Site/);
+  assert.equal(before.single, true);
+  assert.equal(before.accounts.length, 1);
+  assert.deepEqual(before.models.map(m => m.id).sort(), ['only-a', 'shared']);
+  const legacySnapshot = await readFile(paths.providers, 'utf8');
   const texts = [JSON.stringify(manifest(cfg))];
   const first = await rpc('importFiles', { provider, texts });
-  assert.equal(first.results.filter(r => r.status === 'added').length, 19);
+  assert.equal(first.results.filter(r => r.status === 'added').length, 18);
+  assert.equal(first.results.filter(r => r.status === 'failed').length, 1);
   const second = await rpc('importFiles', { provider, texts });
-  assert.deepEqual(second.results.map(r => r.account), first.results.map(r => r.account));
-  const [listed] = await rpc('providers');
-  assert.equal(listed.accounts.length, 19);
-  assert.equal(new Set(listed.accounts.map(a => a.accountId)).size, 19);
+  assert.equal(second.results.filter(r => r.status === 'added').length, 0);
+  const listedRows = await rpc('providers');
+  const listed = listedRows.find(r => r.id === provider);
+  assert.equal(listed.accounts.length, 1);
+  assert.equal(new Set(listedRows.flatMap(r => r.accounts.map(a => a.accountId))).size, 19);
+  assert.deepEqual(await io.readJson(paths.providers), JSON.parse(legacySnapshot));
   assert.equal((await stat(authPath)).mode & 0o777, 0o600);
   const saved = JSON.parse(await readFile(authPath, 'utf8'));
   assert.equal(Object.keys(saved).length, 21);
   assert.equal(saved.other.key, 'fixture');
   assert.equal(saved['newapi-checkin'].key, 'newapi-checkin');
+  assert.equal(saved.newapi.uid, carolineUid);
   assert.ok(!JSON.stringify(saved).includes('fixture-'));
-  assert.deepEqual(await io.readJson(paths.accounts), cfg);
-  console.log('Host: 1 provider; 19 slots; repeat import stable; existing auth and legacy config preserved.');
+  assert.deepEqual(await io.readJson(paths.accounts), { ...cfg, dryRun: false });
+  console.log('Host: 19 independent provider IDs; Caroline legacy route ID retained; import skipped existing login.');
   assert.deepEqual(before.methods.map(m => m.type), ['oauth', 'oauth']);
-  await io.writeJsonAtomic(paths.accounts, { ...cfg, dryRun: false });
   const pass = 'ephemeral-local-only';
-  async function login(method, inputs) {
-    const start = await rpc('authorize', { provider, account: 'new', method, inputs });
+  async function login(providerId, method, inputs) {
+    const start = await rpc('authorize', { provider: providerId, account: 'new', method, inputs });
     assert.equal(start.method, 'auto');
     return rpc('callback', { session: start.session });
   }
-  const a = await login(0, { siteUrl: 'https://a.example', username: 'user', password: pass });
-  const at = { siteUrl: 'https://b.example', userId: '42', accessToken: 'fixture-management' };
-  const b = await login(1, at);
+  const a = await login(provider, 0, { username: 'user', password: pass });
+  const bProvider = siteProviderId(cfg.accounts[2]);
+  const at = { userId: '42', accessToken: 'fixture-management' };
+  const b = await login(bProvider, 1, at);
   assert.ok(a.ok && b.ok && a.account !== b.account);
-  assert.equal((await login(1, { ...at, siteUrl: 'https://a.example/v1' })).account, a.account);
-  assert.equal((await login(1, { ...at, userId: '43' })).ok, false);
-  const [row] = await rpc('providers', { refresh: [provider] });
-  assert.ok(row.usage && row.checkin && row.importable);
-  assert.deepEqual(row.models.map(m => m.id).sort(), ['only-a', 'only-b', 'shared']);
-  assert.ok(row.models.every(m => !m.url && m.apiId === m.id));
-  const manual = first.results[0].account;
-  assert.equal((await rpc('checkin', { provider, account: manual })).outcome, 'inactive');
-  assert.deepEqual(row.accounts.find(x => x.key === manual).models, []);
-  assert.ok(!row.accounts.some(x => x.fellBack));
-  for (const [account, letter, amount] of [[a.account, 'a', '$1.00'], [b.account, 'b', '$2.00']]) {
-    const params = { provider, account };
-    assert.deepEqual(row.accounts.find(x => x.key === account).models.sort(), ['only-' + letter, 'shared']);
+  assert.equal((await login(provider, 1, at)).account, a.account);
+  assert.equal((await login(provider, 1, { ...at, userId: '43' })).ok, false);
+  const rows = await rpc('providers', { refresh: [provider, bProvider] });
+  const rowA = rows.find(r => r.id === provider);
+  const rowB = rows.find(r => r.id === bProvider);
+  assert.ok(rowA.usage && rowA.checkin && rowA.importable);
+  assert.ok(rowB.usage && rowB.checkin && rowB.importable);
+  assert.deepEqual(rowA.models.map(m => m.id).sort(), ['only-a', 'shared']);
+  assert.deepEqual(rowB.models.map(m => m.id).sort(), ['only-b', 'shared']);
+  assert.ok([...rowA.models, ...rowB.models].every(m => !m.url && m.apiId === m.id));
+  const manual = first.results.find(r => r.status === 'added')?.account;
+  assert.ok(manual);
+  const rowsForManual = await rpc('providers');
+  const manualRow = rowsForManual.find(r => r.accounts.some(x => x.key === manual));
+  assert.equal((await rpc('checkin', { provider: manualRow.id, account: manual })).outcome, 'inactive');
+  assert.equal(manualRow.accounts.find(x => x.key === manual).models, undefined);
+  assert.deepEqual(manualRow.models, []);
+  assert.ok(!manualRow.accounts.some(x => x.fellBack));
+  for (const [account, accountProvider, accountRow, letter, amount] of [[a.account, provider, rowA, 'a', '$1.00'], [b.account, bProvider, rowB, 'b', '$2.00']]) {
+    const params = { provider: accountProvider, account };
     const usage = await rpc('usage', params);
     assert.equal(usage.balance, amount);
     assert.equal(usage.windows.find(w => w.name === '临时额度').display, '$0.50');
@@ -131,13 +159,13 @@ try {
     await assert.rejects(dispatch('only-' + (letter === 'a' ? 'b' : 'a')));
   }
   assert.equal((await rpc('checkin', { provider, account: a.account })).outcome, 'done');
-  console.log('Host: merged 3 raw model IDs, isolated account directories, usage, check-in and offline dispatch.');
+  console.log('Host: two independent site catalogs, isolated usage/check-in and offline dispatch.');
   const after = await io.readJson(authPath);
-  assert.equal(Object.keys(after).length, 23);
+  assert.equal(Object.keys(after).length, 21);
   for (const [result, letter] of [[a, 'a'], [b, 'b']]) {
     const auth = after[result.account];
     assert.equal(auth.type, 'oauth');
-    assert.equal(auth.metadata.modelKey, 'sk-fixture-inference-' + letter);
+    assert.equal(auth.metadata.modelKey, 'sk-inference-' + letter);
     assert.equal(auth.metadata.tokenId, '5');
     assert.equal(auth.access, at.accessToken);
     assert.ok(!Object.hasOwn(auth.metadata, 'password'));
@@ -146,8 +174,9 @@ try {
     assert.ok(!(await readFile(file, 'utf8')).includes(pass));
     assert.equal((await stat(file)).mode & 0o777, 0o600);
   }
-  assert.ok(!events.some(e => [pass, at.accessToken, 'fixture-inference'].some(v => e.includes(v))));
-  console.log('Host: both login methods and re-login persisted per account; no password on disk, no credentials logged.');
+  assert.ok(!events.some(e => [pass, at.accessToken, 'sk-inference'].some(v => e.includes(v))));
+  assert.deepEqual(await io.readJson(paths.providers), JSON.parse(legacySnapshot));
+  console.log('Host: 19 site providers, legacy Caroline route ID, disjoint models, two login flows and scoped dispatch.');
 } finally {
   child?.stdin.end();
   child?.kill();

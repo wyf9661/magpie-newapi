@@ -1,15 +1,16 @@
 {
   "name": "magpie-newapi-checkin",
-  "version": "2.0.0",
-  "description": "Native multi-account NewAPI provider for Magpie, with per-site models, balance and daily check-in.",
+  "version": "2.1.0",
+  "description": "Independent per-site NewAPI providers for Magpie with isolated models, balances and daily check-in.",
   "type": "module",
-  "main": "./index.mjs",
+  "main": "./site-plugins.mjs",
   "exports": {
-    ".": "./index.mjs",
-    "./server": "./index.mjs"
+    ".": "./site-plugins.mjs",
+    "./server": "./site-plugins.mjs"
   },
   "files": [
     "index.mjs",
+    "site-plugins.mjs",
     "core.mjs",
     "accounts.mjs",
     "login.mjs",
@@ -32,10 +33,10 @@
   ],
   "license": "MIT",
   "magpie": {
-    "name": "NewAPI",
+    "name": "NewAPI Sites",
     "summary": {
-      "en": "Sign in to multiple sites under one NewAPI provider, with separate models, balances and check-ins.",
-      "zh": "一个 NewAPI 供应商，多站点账号，分账号显示模型、余额、临时额度与签到。"
+      "en": "Each NewAPI site is an independent Magpie provider with its own models, balance and check-in.",
+      "zh": "每个 NewAPI 站点独立显示为 Magpie 供应商，分别管理模型、额度与签到。"
     }
   }
 }
