@@ -56,7 +56,7 @@ try {
     if (u.pathname === '/api/user/login/encryption-key') return ok({ enabled: false });
     if (u.pathname === '/api/user/login') return ok({ user: { id: 42 }, access_token: 'fixture-management' });
     if (u.pathname === '/api/user/self') return ok({ id: 42, quota: u.host === 'a.example' ? 500000 : 1000000 });
-    if (u.pathname === '/api/token/') return ok([{ id: 5, status: 1 }]);
+    if (u.pathname === '/api/token/') return ok([{ id: 5, status: 1, user_id: 42 }]);
     if (u.pathname === '/api/token/5/key') return ok({ key: 'sk-inference-' + u.host[0] });
     if (u.pathname === '/api/user/checkin') return ok({ checked_in_today: u.host === 'a.example',
       active_bonus: { status: 'active', remaining_amount: 250000, expire_at: Math.floor(Date.now() / 1000) + 3600 } });

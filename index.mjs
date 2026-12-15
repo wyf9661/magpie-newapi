@@ -11,7 +11,7 @@ import { accountDay, assertProviderId, siteBase, solveWafChallenge, summarizeBon
 import { assertBinding, createHub } from "./hub.mjs";
 
 import { SOURCE, accountStore, sameAccount, manualOnly, siteProviderId, identity, siteAssignments } from "./accounts.mjs";
-import { loginMethods } from "./login.mjs";
+import { loginMethods, ownedEnabledTokens } from "./login.mjs";
 import { createBindings } from './bindings.mjs';
 import { createRouting } from './routing.mjs';
 import { createUsage } from './usage.mjs';
@@ -359,40 +359,56 @@ async function setProviderKey(providerId, key) {
   if (!liveKeys.includes(normalized)) throw new Error("key readback mismatch");
 }
 
-async function syncKey(account, paths, cfg) {
+async function syncKey(account, paths, cfg, operations = {}) {
   if (cfg?.enabled === false || cfg?.dryRun || account.enabled === false || account.routeEnabled !== true) return { action: "disabled-config" };
   const providerId = assertProviderId(account.providerId);
   if (account.nativeProvider === true) return { action: "native-provider" };
-  const result = { action: "none", message: "" };
   const provider = findProvider(await readJson(paths.providers, null), providerId);
   if (!provider) return { action: "warn", message: `providers.json 里没有 ${providerId}` };
   assertBinding(provider, account);
-  const identity = await fetchBalance(account);
+  const verifyBalance = operations.fetchBalance ?? fetchBalance;
+  const getTokens = operations.listTokens ?? listTokens;
+  const getKeys = operations.revealKeys ?? revealKeys;
+  const writeKey = operations.setProviderKey ?? setProviderKey;
+  const identity = await verifyBalance(account);
   if (String(identity.id) !== String(account.userId)) throw new Error("account identity mismatch");
-  const currentKey = normalizeKey(provider.key ?? "");
+  const currentKeyText = typeof provider.key === "string" ? provider.key.trim() : "";
+  const currentKey = normalizeKey(currentKeyText);
+  if (currentKeyText && !currentKey) return { action: "conflict", message: "旧 provider key 格式无法确认，未改写" };
+  const explicitKey = account.apiKey != null && account.apiKey !== "";
   let newKey = normalizeKey(account.apiKey);
+  if (explicitKey && !newKey) return { action: "conflict", message: "显式推理 key 无法确认，未改写" };
   let enabledCount = 0;
   if (!newKey) {
-    const tokens = await listTokens(account);
-    const enabled = tokens.filter((t) => t.status === 1);
+    const tokens = await getTokens(account);
+    const enabled = ownedEnabledTokens(account, tokens);
     enabledCount = enabled.length;
-    const selected = account.tokenId !== undefined ? enabled.filter((t) => String(t.id) === String(account.tokenId)) : enabled;
-    if (account.tokenId !== undefined && selected.length !== 1) return { action: "warn", message: "指定的 token 不存在或未启用" };
-    const keys = await revealKeys(account, selected.map((t) => t.id));
-    const enabledKeys = [...keys.values()].map(normalizeKey).filter(Boolean);
-    if (account.tokenId === undefined && currentKey && enabledKeys.includes(currentKey)) {
-      return { action: "none", message: "当前 key 仍有效", enabledCount };
+    const selected = account.tokenId !== undefined
+      ? enabled.filter(t => String(t.id) === String(account.tokenId))
+      : enabled;
+    if (account.tokenId !== undefined && selected.length !== 1) {
+      return { action: currentKey ? "conflict" : "warn", message: "指定 token 不存在、未启用或无法验证归属", enabledCount };
     }
-    if (selected.length === 1 && keys.size === 1) newKey = normalizeKey(keys.get(String(selected[0].id)));
+    if (!selected.length) {
+      return { action: currentKey ? "conflict" : "warn", message: currentKey ? "旧 provider key 无本站用户归属证明，未改写" : "没有可验证归属的启用 token", enabledCount };
+    }
+    const keys = await getKeys(account, selected.map(t => t.id));
+    if (currentKey && account.tokenId === undefined) {
+      const matches = selected.filter(t => normalizeKey(keys.get(String(t.id))) === currentKey);
+      if (matches.length === 1) return { action: "none", message: "旧 provider key 与本站唯一归属 token 一致", enabledCount };
+      return { action: "conflict", message: "旧 provider key 不匹配本站已验证 token，未改写", enabledCount };
+    }
+    if (selected.length === 1 && keys.has(String(selected[0].id))) newKey = normalizeKey(keys.get(String(selected[0].id)));
   }
   if (!newKey || newKey === normalizeKey(account.accessToken)) {
-    return { action: "warn", message: `无法安全确定推理 API key（启用 token 数 ${enabledCount}）`, enabledCount };
+    return { action: "warn", message: `无法安全确定推理 API key（已验证归属 token 数 ${enabledCount}）`, enabledCount };
   }
-  if (currentKey === newKey) return { action: "none", message: "当前 key 与指定 key 一致", enabledCount };
-  await setProviderKey(providerId, newKey);
-  result.action = "updated";
-  result.message = "推理 API key 已同步";
-  return { ...result, enabledCount };
+  if (currentKey && currentKey !== newKey) {
+    return { action: "conflict", message: "旧 provider 已有不同 key；拒绝自动改绑", enabledCount };
+  }
+  if (currentKey === newKey) return { action: "none", message: "当前 key 与指定本站 key 一致", enabledCount };
+  await writeKey(providerId, newKey);
+  return { action: "updated", message: "推理 API key 已同步", enabledCount };
 }
 
 // ---------------------------------------------------------------------------
@@ -440,6 +456,7 @@ async function liveProvider(pid, account, paths) {
 }
 
 async function adoptCreatedTempProvider(account, paths) {
+  if (account.nativeProvider === true) return "native-provider";
   if (account.routeEnabled === undefined) throw new Error("temporary-quota control requires explicit route management");
   const provider = await liveProvider(account.providerId, account, paths);
   if (!provider.off) return "manual-on";
@@ -1177,7 +1194,7 @@ async function server(input, options = {}, slot = 0) {
     timer = setInterval(() => { tick(paths); }, 60_000);
     timer.unref?.();
     setTimeout(() => { tick(paths); }, 5_000).unref?.();
-    log("已加载 NewAPI 2.1.0（站点独立 provider）");
+    log("已加载 NewAPI 2.1.1（站点独立 provider）");
   }
   return {
     config: async cfg => {

@@ -113,7 +113,7 @@ test('failed login, interactive verification, missing credentials and identity m
 
 test('ambiguity across pages never reads any key; explicit token ID reads only that key', async t => {
   const { login, calls, options } = await setup(t);
-  options.tokens = page => json({ page, total: 2, page_size: 1, items: [{ id: page + 3, status: 1 }] });
+  options.tokens = page => json({ page, total: 2, page_size: 1, items: [{ id: page + 3, status: 1, user_id: 42 }] });
   assert.match((await login(at)).error, /多个/);
   assert.equal(calls.filter(c => c.init.method !== 'GET').length, 0);
   assert.equal((await login({ ...at, tokenId: '5' })).type, 'success');
@@ -121,7 +121,7 @@ test('ambiguity across pages never reads any key; explicit token ID reads only t
   assert.equal((await login({ ...at, tokenId: '9' })).type, 'failed');
   assert.ok(calls.every(c => c.init.method === 'GET'));
   for (const items of [[], [{ id: 5, status: 2 }], [{ id: 5, status: 1, expired_time: 1 }],
-    [{ id: 5, status: 1, user_id: 6 }], [...single, ...single], { items: [], total: 1 }, { items: single, total: 0 }]) {
+    [{ id: 5, status: 1 }], [{ id: 5, status: 1, user_id: 6 }], [...single, ...single], { items: [], total: 1 }, { items: single, total: 0 }]) {
     options.tokens = () => json(items);
     assert.equal((await login(at)).type, 'failed');
     assert.ok(calls.every(c => c.init.method === 'GET'));

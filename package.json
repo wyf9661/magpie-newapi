@@ -1,6 +1,6 @@
 {
   "name": "magpie-newapi-checkin",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Independent per-site NewAPI providers for Magpie with isolated models, balances and daily check-in.",
   "type": "module",
   "main": "./site-plugins.mjs",

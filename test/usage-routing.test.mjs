@@ -192,7 +192,7 @@ test('legacy reference: unique key in memory, no key copied from provider or exp
   assert.deepEqual(Object.keys(await list(ref, true)), ['common', 'only-a']);
   const siteLoader = await loader(ref);
   await dispatch(siteLoader, 'only-a');
-  mocks['/api/token/'] = () => ok([{ id: 5, status: 1 }, { id: 6, status: 1 }]);
+  mocks['/api/token/'] = () => ok([{ id: 5, status: 1, user_id: 42 }, { id: 6, status: 1, user_id: 42 }]);
   mocks['/api/user/models'] = () => ok(['not-routable']);
   calls.length = 0;
   assert.deepEqual(await list(ref, true), {}); await assert.rejects(dispatch(siteLoader, 'only-a'));

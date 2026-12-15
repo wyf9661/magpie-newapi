@@ -49,12 +49,77 @@ test('first add works with empty config; duplicate ids and bad json fail closed'
 test('provider plan never treats a management token as a model API key', async t => {
   const { paths } = await fixture(t);
   const calls = [];
-  const hub = createHub({ ...api, paths, runMagpie: async (...args) => { calls.push(args); }, fetchBalance: async () => ({ id: '419' }), listTokens: async () => [{ id: 1, status: 1 }], revealKeys: async () => new Map([['1', 'fixture-inference-key']]) });
+  const hub = createHub({ ...api, paths, runMagpie: async (...args) => { calls.push(args); }, fetchBalance: async () => ({ id: '419' }), listTokens: async () => [{ id: 1, status: 1, user_id: '419' }], revealKeys: async () => new Map([['1', 'fixture-inference-key']]) });
   const plan = await hub.ensure('sample', false);
   assert.equal(plan.action, 'create');
   assert.deepEqual(calls, []);
   assert.ok(!JSON.stringify(plan).includes('fixture-inference-key'));
   assert.ok(!JSON.stringify(plan).includes(sample.accessToken));
+});
+
+test('legacy background sync refuses to rebind an existing provider key to another valid token', async t => {
+  const { paths } = await fixture(t);
+  await api.writeJsonAtomic(paths.providers, { providers: [boundProvider('sk-current-owned-key')] });
+  const writes = [];
+  const calls = [];
+  const hub = createHub({ ...api, paths,
+    runMagpie: async (...args) => { calls.push(args); return ''; },
+    fetchBalance: async () => ({ id: '419' }),
+    listTokens: async () => [{ id: 1, status: 1, user_id: '419' }],
+    revealKeys: async () => new Map([['1', 'sk-different-token-key']]),
+    setProviderKey: async (...args) => { writes.push(args); },
+  });
+  const result = await hub.ensure('sample', true);
+  assert.equal(result.action, 'conflict');
+  assert.equal(result.code, 'existing-key-not-bound-to-unique-owned-token');
+  assert.deepEqual(writes, []);
+  assert.deepEqual(calls, []);
+  assert.equal((await api.readJson(paths.providers)).providers[0].key, 'sk-current-owned-key');
+  assert.doesNotMatch(JSON.stringify(result), /sk-current-owned-key|sk-different-token-key/);
+});
+
+test('missing or mismatched token owner fails closed before revealing or writing keys', async t => {
+  for (const token of [{ id: 1, status: 1 }, { id: 1, status: 1, user_id: '420' }]) {
+    const { paths } = await fixture(t);
+    await api.writeJsonAtomic(paths.providers, { providers: [boundProvider('sk-current-owned-key')] });
+    const calls = [];
+    const hub = createHub({ ...api, paths,
+      runMagpie: async (...args) => { calls.push(args); return ''; },
+      fetchBalance: async () => ({ id: '419' }),
+      listTokens: async () => [token],
+      revealKeys: async () => { throw new Error('unowned token key must not be read'); },
+      setProviderKey: async (...args) => { calls.push(['set-key', ...args]); },
+    });
+    const result = await hub.ensure('sample', true);
+    assert.equal(result.action, 'conflict');
+    assert.deepEqual(calls, []);
+    assert.equal((await api.readJson(paths.providers)).providers[0].key, 'sk-current-owned-key');
+  }
+});
+
+test('legacy scheduler key sync never replaces a different provider key or trusts unknown token ownership', async t => {
+  const { paths } = await fixture(t);
+  await api.writeJsonAtomic(paths.providers, { providers: [boundProvider('sk-current-owned-key')] });
+  const writes = [];
+  const operations = {
+    fetchBalance: async () => ({ id: '419' }),
+    listTokens: async () => [{ id: 1, status: 1, user_id: '419' }],
+    revealKeys: async () => new Map([['1', 'sk-different-token-key']]),
+    setProviderKey: async (...args) => writes.push(args),
+  };
+  const conflict = await api.syncKey(sample, paths, { enabled: true }, operations);
+  assert.equal(conflict.action, 'conflict');
+  assert.deepEqual(writes, []);
+  operations.listTokens = async () => [{ id: 1, status: 1, user_id: '420' }];
+  operations.revealKeys = async () => { throw new Error('must not reveal an unowned token'); };
+  const wrongUser = await api.syncKey(sample, paths, { enabled: true }, operations);
+  assert.equal(wrongUser.action, 'conflict');
+  assert.deepEqual(writes, []);
+  operations.listTokens = async () => [{ id: 1, status: 1 }];
+  const unknownOwner = await api.syncKey(sample, paths, { enabled: true }, operations);
+  assert.equal(unknownOwner.action, 'conflict');
+  assert.deepEqual(writes, []);
+  assert.equal((await api.readJson(paths.providers)).providers[0].key, 'sk-current-owned-key');
 });
 
 test('explicit apiKey is used without listing or revealing site tokens and stays secret in summaries', async t => {
@@ -138,7 +203,7 @@ test('provider creation is journaled, bound, kept off until model refresh, then 
   const hub = createHub({
     ...api, paths, runMagpie,
     fetchBalance: async () => ({ id: '419' }),
-    listTokens: async () => [{ id: 1, status: 1 }],
+    listTokens: async () => [{ id: 1, status: 1, user_id: '419' }],
     revealKeys: async () => new Map([['1', key]]),
     setProviderKey: async (_id, value) => {
       assert.equal(value, key);
@@ -208,7 +273,7 @@ test('reconciled provider remains off during background polling until explicit e
     ...api, paths,
     runMagpie: async args => { calls.push(args); if (args[0] === 'providers') return 'Sample custom  sample  https://site.example  ○ switched off\n'; return ''; },
     fetchBalance: async () => ({ id: '419' }),
-    listTokens: async () => [{ id: 1, status: 1 }],
+    listTokens: async () => [{ id: 1, status: 1, user_id: '419' }],
     revealKeys: async () => new Map([['1', 'fixture-inference-key']]),
     liveProvider: async (id, account, livePaths) => ({ off, id, account, livePaths }),
   });

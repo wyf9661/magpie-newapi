@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { accountDay, assertProviderId, noticeKey, siteBase, validateConfig } from './core.mjs';
 import { LEGACY_PROVIDER, manualOnly } from './accounts.mjs';
+import { ownedEnabledTokens } from './login.mjs';
 
 const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
 const SITE_FIELDS = new Set(['providerId', 'siteUrl', 'userId', ...EDITABLE]);
@@ -157,22 +158,38 @@ export function createHub(io) {
     if (account.proxy && !provider) return { action: 'needs-proxy', code: 'management-proxy-does-not-configure-provider-proxy' };
     const identity = await fetchBalance(account);
     if (String(identity.id) !== String(account.userId)) return { action: 'conflict', code: 'identity' };
+    const currentKeyText = typeof provider?.key === 'string' ? provider.key.trim() : '';
+    const currentKey = cleanKey(currentKeyText);
+    if (currentKeyText && !currentKey) return { action: 'conflict', code: 'existing-key-unreadable' };
+    const explicitKey = account.apiKey != null && account.apiKey !== '';
     let key = cleanKey(account.apiKey);
-    let selected = [];
+    if (explicitKey && !key) return { action: 'conflict', code: 'explicit-key-invalid' };
     let enabledCount = 0;
     if (!key) {
       const tokens = await listTokens(account);
-      const enabled = tokens.filter(t => t.status === 1);
+      const enabled = ownedEnabledTokens(account, tokens);
       enabledCount = enabled.length;
-      selected = account.tokenId !== undefined ? enabled.filter(t => String(t.id) === String(account.tokenId)) : enabled;
-      if (account.tokenId !== undefined && selected.length !== 1) return { action: 'needs-key', code: 'selected-token-unavailable', enabledTokens: enabledCount };
+      const selected = account.tokenId !== undefined
+        ? enabled.filter(t => String(t.id) === String(account.tokenId))
+        : enabled;
+      if (account.tokenId !== undefined && selected.length !== 1) {
+        return { action: currentKey ? 'conflict' : 'needs-key', code: 'selected-token-unavailable-or-not-owned', enabledTokens: enabledCount };
+      }
+      if (!selected.length) {
+        return { action: currentKey ? 'conflict' : 'needs-key', code: 'no-token-with-verified-user-ownership', enabledTokens: enabledCount };
+      }
       const keys = await revealKeys(account, selected.map(t => t.id));
-      const current = cleanKey(provider?.key);
-      if (account.tokenId === undefined && current && [...keys.values()].map(cleanKey).includes(current)) key = current;
-      else if (selected.length === 1 && keys.size === 1) key = cleanKey(keys.get(String(selected[0].id)));
+      if (currentKey && account.tokenId === undefined) {
+        const matches = selected.filter(t => cleanKey(keys.get(String(t.id))) === currentKey);
+        if (matches.length !== 1) return { action: 'conflict', code: 'existing-key-not-bound-to-unique-owned-token', enabledTokens: enabledCount };
+        key = currentKey;
+      } else if (selected.length === 1 && keys.has(String(selected[0].id))) {
+        key = cleanKey(keys.get(String(selected[0].id)));
+      }
     }
     if (!key || key === cleanKey(account.accessToken)) return { action: 'needs-key', code: 'ambiguous-or-unavailable', enabledTokens: enabledCount };
-    return { action: provider ? 'sync' : 'create', key, provider, needsKeyWrite: cleanKey(provider?.key) !== key };
+    if (currentKey && currentKey !== key) return { action: 'conflict', code: 'refusing-to-rebind-existing-provider-key', enabledTokens: enabledCount };
+    return { action: provider ? 'sync' : 'create', key, provider, needsKeyWrite: !currentKey };
   }
   async function finalizeCreated(id, account, managed) {
     const record = managed.sites[id];

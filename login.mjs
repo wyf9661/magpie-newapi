@@ -43,6 +43,15 @@ async function passwordLogin(io, site, inputs, signal) {
   return { userId: String(userId), accessToken };
 }
 
+// A token may authorize inference only when the site explicitly reports that it
+// belongs to the logged-in user. Unknown ownership is not treated as a match.
+export function ownedEnabledTokens(site, tokens, now = Date.now()) {
+  if (!Array.isArray(tokens)) throw new Error('invalid token list');
+  return tokens.filter(t => t?.status === 1 && t.user_id != null && String(t.user_id) === String(site.userId) &&
+    (t.expired_time == null || t.expired_time === -1 || t.expired_time === 0 ||
+      (Number.isFinite(t.expired_time) && t.expired_time > now / 1000)));
+}
+
 // Obtain just the selected existing token. Never create a token, change its group,
 // or reveal every key to guess which one the user intended.
 export async function syncExisting(io, site, { tokenId, signal } = {}) {
@@ -51,14 +60,13 @@ export async function syncExisting(io, site, { tokenId, signal } = {}) {
   const selection = tokenId ?? site.tokenId;
   if (selection != null && !tokenIdOK(String(selection))) fail('令牌 ID 格式不正确。');
   const tokens = await io.listTokens(site, signal);
-  const enabled = tokens.filter(t => t.status === 1 && (t.expired_time == null || t.expired_time === -1 ||
-    t.expired_time === 0 || (Number.isFinite(t.expired_time) && t.expired_time > Date.now() / 1000)));
+  const enabled = ownedEnabledTokens(site, tokens);
   const candidates = selection == null ? enabled : enabled.filter(t => String(t.id) === String(selection));
   if (candidates.length > 1) fail('有多个启用的模型令牌，请指定令牌 ID。');
   if (candidates.length !== 1) fail('未找到可用的模型令牌，请先检查站点上的令牌。');
   const item = candidates[0];
   const id = String(item.id);
-  if (!tokenIdOK(id) || (item.user_id != null && String(item.user_id) !== String(site.userId))) fail('模型令牌归属不符。');
+  if (!tokenIdOK(id) || item.user_id == null || String(item.user_id) !== String(site.userId)) fail('模型令牌归属未能确认，已停止同步。');
   const key = modelKey(await io.readTokenKey(site, item.id, signal), site.accessToken);
   if (!key) fail('未能读取指定的模型令牌，未更改账号。');
   return { key, tokenId: id, balance };
