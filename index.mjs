@@ -1,57 +1,26 @@
-// newapi-checkin: Magpie 插件 —— New API 多站点管理中心。
-// 每个站点仍是独立的原生 Magpie custom provider；本插件负责管理账号、签到、余额、临时额度与公告。
-//
-// 安全边界：不创建/删除站点 API token，不发 chat/completion 请求，不探测服务活性；
-// provider 模型目录只在显式或调度的 provider ensure 中通过只读模型列表刷新获取。远端 JS 挑战一律不执行。
-//
-// 写盘约定：
-//   - provider 创建、key、模型目录与开关全部交给 Magpie 原生 CLI；不整档重写 providers.json。
-//   - provider 创建/最终启用写入 providers-managed.json journal；临时额度的开关所有权写入 provider-control.json。
-//   - provider 实时 on/off 读 Magpie CLI；providers.json 只用于绑定身份校验。
-//   - accounts/state/history/notices/claims 都是插件私有数据，原子写入且不返回凭据。
-//
-// 配置与状态放在 <magpie config>/newapi-checkin/：
-//   accounts.json  { schedule:{time,timeZone}, solver:{enabled,baseUrl,apiKey,timeoutSeconds}, dryRun?:true,
-//                    accounts:[{name,siteUrl,userId,accessToken,apiKey?,providerId,enabled,checkinEnabled,
-//                               routeEnabled,tempQuota,tempQuotaMinUsd,checkinTime,proxy}] }
-// 新站点默认 routeEnabled=true；既有配置缺省时保持 unmanaged，避免升级时擅自新增/启用路由 provider。
-//   state.json     每站最近一次运行结果（余额/签到/key 同步/临时额度）
-// 临时额度：账号设 tempQuota:true 且 routeEnabled:true 时每 5 分钟读取 grants 或 active_bonus，
-//   把 {availableUsd, expiresAt} 记进 state.json。低于阈值时关闭插件创建/明确接管的 provider；
-//   不碰分组、不碰顺序、不碰权重。分布决策归 route-tuner。
-// 单站签到时间：账号设 checkinTime:"08:00" 后不在全局时间签到，改到该时间单独签
-//   （当天错过会补签，claims/checkin-<providerId>-<日期> 防重复，失败最多重试 3 次）。
-//   run-now        存在则立即跑一轮并删除（手动触发）
-//   history.json   最近 400 条签到结果（旁路记录，写失败不影响签到）
-//
-// 结果形状：{outcome, code, message, rewardQuota}
-//   outcome 给调度用：success / already / inactive 是确定结果，当天不再重试；
-//     waiting（站点判定余额过高）不是故障，按普通尝试计数，余额降下来再签。
-//   code 给展示用：success / already / inactive / not-signed / balance / verify /
-//     login / rate / shape / network / busy / disabled / dry-run / unknown-site。
-//   message 一律是本地措辞，不回显上游原文。
-// 单站手动补签走 manager.mjs（容器内 magpie-bun manager.mjs checkin <id>）：
-//   不看签到时段、不受当日 3 次上限限制、已签不重复领取，
-//   不消耗自动重试预算（记 manualAttempts），不碰 key 同步、临时额度、provider 开关；
-//   dryRun / 全局 enabled=false 一律拒绝。
-//   claims/        每日 claim 文件，防重启重复跑（只在拿到确定结果后写）
+// Native NewAPI accounts use Magpie's sign-in store. The v1 configuration,
+// ledger and claims stay in newapi-checkin/; upgrades never replace providers.
+// Never log upstream response bodies, credentials or raw network exceptions.
 
 import { mkdir, readFile, writeFile, rename, unlink, stat, open, rmdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { accountDay, assertProviderId, endpointBase, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
+import { accountDay, assertProviderId, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
 import { assertBinding, createHub } from "./hub.mjs";
 
-const PROVIDER = "newapi-checkin";
+import { PROVIDER, SOURCE, accountStore, sameAccount, manualOnly } from "./accounts.mjs";
+import { loginMethods } from "./login.mjs";
+import { createBindings } from './bindings.mjs';
+import { createRouting } from './routing.mjs';
+import { createUsage } from './usage.mjs';
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const HTTP_TIMEOUT_MS = 30000;
 const MAGPIE_BIN = process.env.MAGPIE_BIN || "/opt/magpie/bin/magpie";
 const MAX_CHECKIN_ATTEMPTS = 3;
 
 const log = (...a) => console.log("[newapi-checkin]", ...a);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------------------------------------------------------------------------
 // 配置 / 状态文件
@@ -60,6 +29,7 @@ function pathsOf(directory) {
   const base = join(directory, "newapi-checkin");
   return {
     base,
+    auth: join(directory, 'plugin-auth.json'),
     accounts: join(base, "accounts.json"),
     state: join(base, "state.json"),
     runNow: join(base, "run-now"),
@@ -123,12 +93,12 @@ function findProvider(doc, id) {
 // ---------------------------------------------------------------------------
 // HTTP（带超时；只打管理接口，永不打模型接口）
 // ---------------------------------------------------------------------------
-async function httpJson(url, { method = "GET", headers = {}, body, timeoutMs = HTTP_TIMEOUT_MS, proxy } = {}) {
+async function httpJson(url, { method = "GET", headers = {}, body, timeoutMs = HTTP_TIMEOUT_MS, proxy, signal } = {}) {
   const res = await fetch(url, {
     method,
     headers: { "User-Agent": UA, Accept: "application/json", ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
     // Management responses must not forward account headers through a redirect.
     redirect: "error",
     // 账号自有代理（Bun fetch 的 proxy 选项；magpie 插件宿主原样透传）。
@@ -157,7 +127,8 @@ function isShieldChallenge(raw) {
 // plugin host; preserve the response so the UI can tell the site needs attention.
 async function siteJson(account, path, opts = {}) {
   const base = siteBase(account);
-  const response = await httpJson(base + path, { ...opts, proxy: account.proxy });
+  const response = await httpJson(base + path, { ...opts, proxy: account.proxy })
+    .catch(() => { throw new Error('站点请求未完成'); });
   if (response.data === null && isShieldChallenge(response.raw)) response.text = "站点要求浏览器人机验证；为安全起见插件不会执行站点返回的脚本";
   return response;
 }
@@ -176,8 +147,8 @@ function assertTokenId(value) {
 // ---------------------------------------------------------------------------
 // 余额：GET /api/user/self
 // ---------------------------------------------------------------------------
-async function fetchBalance(account) {
-  const { status, data } = await siteJson(account, "/api/user/self", { headers: authHeaders(account) });
+async function fetchBalance(account, signal) {
+  const { status, data } = await siteJson(account, "/api/user/self", { headers: authHeaders(account), signal });
   if (status < 200 || status >= 300 || data?.success !== true) throw new Error(`balance http ${status}`);
   const quota = data.data?.quota;
   return {
@@ -190,95 +161,7 @@ async function fetchBalance(account) {
 }
 
 // ---------------------------------------------------------------------------
-// Turnstile 求解（复用 metapi 的求解器服务与协议顺序）：
-//   1) 同步 POST {baseUrl}/solve {url, sitekey, timeout}，X-API-Key 鉴权
-//   2) 异步 createTask + getTaskResult 轮询（CapSolver 格式）
-//   3) GET {baseUrl}/turnstile?url=&sitekey= → GET /result?id= 轮询
-// ---------------------------------------------------------------------------
-function isTurnstileRequired(message) {
-  const text = String(message ?? "").toLowerCase();
-  return text.includes("turnstile token 为空") ||
-    (text.includes("turnstile") && (text.includes("token") || text.includes("校验") || text.includes("验证") || text.includes("verif")));
-}
-
-async function solveTurnstile(solver, pageUrl, sitekey) {
-  if (!solver?.enabled || !solver.baseUrl) return null;
-  const baseUrl = endpointBase(solver.baseUrl, "solver URL", true);
-  const apiKey = solver.apiKey ?? "";
-  const timeoutMs = Math.min(180, Math.max(15, Number(solver.timeoutSeconds) || 60)) * 1000;
-
-  // 1) 同步 /solve
-  try {
-    const { status, data } = await httpJson(`${baseUrl}/solve`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-API-Key": apiKey },
-      body: { url: pageUrl, sitekey, timeout: Math.ceil(timeoutMs / 1000) },
-      timeoutMs,
-    });
-    if (status === 200 && typeof data?.token === "string" && data.token) return data.token;
-  } catch { /* 降级 */ }
-
-  // 2) createTask + getTaskResult
-  try {
-    const created = await httpJson(`${baseUrl}/createTask`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: { clientKey: apiKey, task: { type: "TurnstileTaskProxyless", websiteURL: pageUrl, websiteKey: sitekey } },
-      timeoutMs,
-    });
-    const taskId = created.data?.taskId;
-    if (created.status === 200 && taskId && !created.data?.errorId) {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        await sleep(3000);
-        const poll = await httpJson(`${baseUrl}/getTaskResult`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: { clientKey: apiKey, taskId },
-          timeoutMs: Math.max(5000, deadline - Date.now()),
-        }).catch(() => null);
-        if (poll?.data?.errorId) break;
-        if (poll?.data?.status === "ready" && poll.data.solution?.token) return poll.data.solution.token;
-      }
-    }
-  } catch { /* 降级 */ }
-
-  // 3) GET /turnstile → /result
-  try {
-    const q = new URLSearchParams({ url: pageUrl, sitekey });
-    const created = await httpJson(`${baseUrl}/turnstile?${q}`, {
-      headers: { "X-API-Key": apiKey },
-      timeoutMs,
-    });
-    const taskId = created.data?.taskId;
-    if (created.status >= 200 && created.status < 300 && taskId && !created.data?.errorId) {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        await sleep(1000);
-        const poll = await httpJson(`${baseUrl}/result?id=${encodeURIComponent(taskId)}`, {
-          headers: { "X-API-Key": apiKey },
-          timeoutMs: Math.max(5000, deadline - Date.now()),
-        }).catch(() => null);
-        if (poll?.data?.errorId) break;
-        const solution = poll?.data?.solution ?? poll?.data;
-        if (poll?.status >= 200 && poll.status < 300 && solution?.token) return solution.token;
-      }
-    }
-  } catch { /* 全部失败 */ }
-  return null;
-}
-
-async function sitekeyOf(account) {
-  try {
-    const { data } = await siteJson(account, "/api/status", {});
-    return data?.data?.turnstile_site_key || data?.data?.turnstileSiteKey || null;
-  } catch {
-    return null;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 签到：先查状态，已签不重复 POST；未签 POST 一次；Turnstile 求解后重试一次。
+// 只处理标准签到；需要人机验证时交给用户，不执行远端脚本或重试验证。
 // ---------------------------------------------------------------------------
 function rewardOf(data) {
   const d = data?.data ?? {};
@@ -299,7 +182,7 @@ function outcomeOf(outcome, code, message, rewardQuota = null) {
 function classifyFailure(status, message, data, responseText = "") {
   if (/浏览器验证|不会执行站点返回的脚本/.test(String(responseText))) return outcomeOf("captcha", "verify", "站点要求浏览器验证，请到站点手动完成");
   if (status === 401) return outcomeOf("error", "login", "登录凭据失效，需要重新登录站点");
-  if (status === 403) return outcomeOf("captcha", "verify", "站点要求人机验证，请到站点手动签到");
+  if (status === 403 || /turnstile|captcha|人机验证/i.test(String(message ?? ""))) return outcomeOf("captcha", "verify", "站点要求人机验证，请到站点手动签到");
   if (status === 429) return outcomeOf("error", "rate", "站点限流，稍后再试");
   if (!data) return outcomeOf("error", "shape", `站点返回非 JSON（http ${status}，可能被盾拦截）`);
   const text = String(message ?? "");
@@ -309,25 +192,21 @@ function classifyFailure(status, message, data, responseText = "") {
   return outcomeOf("error", "error", `签到失败（http ${status}）`);
 }
 
-async function checkin(account, solver, today, opts = {}) {
-  if (opts.enabled === false || opts.dryRun || account.enabled === false || account.checkinEnabled === false) {
-    return outcomeOf("error", opts.dryRun ? "dry-run" : "disabled", "Check-in side effects blocked by configuration");
-  }
-  const base = siteBase(account);
+async function checkinStatus(account, today, signal) {
   const month = today.slice(0, 7);
-
-  // Fail closed: only a successful, explicit not-checked state permits a POST.
-  let statusData = null;
   try {
-    const response = await siteJson(account, `/api/user/checkin?month=${month}`, { headers: authHeaders(account) });
+    const response = await siteJson(account, '/api/user/checkin?month=' + month, { headers: authHeaders(account), signal });
     const { status, data } = response;
     if (status < 200 || status >= 300 || data?.success !== true) {
-      return classifyFailure(status, data?.message, data, response.text);
+      return { result: classifyFailure(status, data?.message, data, response.text) };
     }
-    statusData = data.data;
+    return { payload: data.data, result: statusResult(data.data, today) };
   } catch {
-    return outcomeOf("error", "network", "状态查询失败，未提交签到");
+    return { result: outcomeOf('error', 'network', '状态查询失败，未提交签到') };
   }
+}
+
+function statusResult(statusData, today) {
   if (!statusData || typeof statusData !== "object") {
     return outcomeOf("error", "shape", "状态格式未知，未提交签到");
   }
@@ -352,21 +231,22 @@ async function checkin(account, solver, today, opts = {}) {
     return outcomeOf("error", "shape", "签到状态未知，未提交签到");
   }
 
-  // 只读刷新：查完状态就返回，不提交、不求解、不计数。
-  if (opts.readOnly) {
-    return statusData
-      ? outcomeOf("pending", "not-signed", "今日未签到")
-      : outcomeOf("pending", "unknown", "状态接口无响应，未验证");
+  return outcomeOf('pending', 'not-signed', '今日未签到');
+}
+
+async function checkin(account, _unused, today, opts = {}) {
+  if (opts.enabled === false || opts.dryRun || account.enabled === false || manualOnly(account)) {
+    return outcomeOf('error', opts.dryRun ? 'dry-run' : 'disabled', '签到已关闭');
   }
-
-  const post = (query = "") =>
-    siteJson(account, `/api/user/checkin${query}`, { method: "POST", headers: authHeaders(account), body: {} });
-
+  const { result } = await checkinStatus(account, today, opts.signal);
+  if (opts.readOnly || result.outcome !== 'pending') return result;
   let res;
   try {
-    res = await post();
-  } catch (e) {
-    return outcomeOf("error", "network", `签到请求失败: ${e.message}`);
+    res = await siteJson(account, '/api/user/checkin', {
+      method: 'POST', headers: authHeaders(account), body: {}, signal: opts.signal,
+    });
+  } catch {
+    return outcomeOf('error', 'network', '签到请求未完成，请先检查站点记录');
   }
 
   if (res.status >= 200 && res.status < 300 && res.data?.success === true) {
@@ -376,24 +256,6 @@ async function checkin(account, solver, today, opts = {}) {
   const message = String(res.data?.message ?? "");
   if (res.status >= 200 && res.status < 300 && /已签|already|重复/i.test(message)) {
     return outcomeOf("already", "already", "今日已签到");
-  }
-
-  if (isTurnstileRequired(message)) {
-    const sitekey = await sitekeyOf(account);
-    if (!sitekey) return outcomeOf("captcha", "verify", "需要 Turnstile 但取不到 sitekey");
-    const token = await solveTurnstile(solver, `${base}/`, sitekey);
-    if (!token) return outcomeOf("captcha", "verify", "Turnstile 求解失败（求解器未配置或无结果）");
-    try {
-      const retry = await post(`?turnstile=${encodeURIComponent(token)}`);
-      if (retry.status >= 200 && retry.status < 300 && retry.data?.success === true) {
-        return outcomeOf("success", "success", "签到成功（Turnstile 求解后）", rewardOf(retry.data));
-      }
-      const retryMsg = String(retry.data?.message ?? "");
-      if (retry.status >= 200 && retry.status < 300 && /已签|already|重复/i.test(retryMsg)) return outcomeOf("already", "already", "今日已签到");
-      return outcomeOf("captcha", "verify", "Turnstile 求解后仍未通过，请到站点手动完成验证");
-    } catch (e) {
-      return outcomeOf("error", "network", `Turnstile 重试请求失败: ${e.message}`);
-    }
   }
 
   return classifyFailure(res.status, message, res.data, res.text);
@@ -407,26 +269,46 @@ const DEFINITIVE = new Set(["success", "already", "inactive"]);
 // 当前 key 仍在上游且启用 → 不动；当前 key 失效且上游恰好一个启用 token → 更新；
 // 其余情况（多个启用且无一匹配等）→ 不动，记警告。绝不创建/删除 token。
 // ---------------------------------------------------------------------------
-async function listTokens(account) {
-  const base = siteBase(account);
+async function listTokens(account, signal) {
   const all = [];
   const seen = new Set();
-  for (let page = 0; page < 50; page++) {
-    const { status, data } = await siteJson(account, `/api/token/?p=${page}&size=100`, {
-      headers: authHeaders(account),
+  let total;
+  for (let page = 1; page <= 50; page++) {
+    const { status, data } = await siteJson(account, '/api/token/?p=' + page + '&page_size=100&size=100', {
+      headers: authHeaders(account), signal,
     });
-    if (status < 200 || status >= 300 || data?.success !== true) throw new Error(`token list http ${status}`);
-    const items = data.data?.items ?? data.data;
-    if (!Array.isArray(items)) throw new Error("incomplete token list");
-    for (const item of items) {
-      const id = assertTokenId(item?.id);
-      if (seen.has(id) || !Number.isFinite(item?.status)) throw new Error("invalid token list");
-      seen.add(id);
+    if (status < 200 || status >= 300 || data?.success !== true) throw new Error('token list unavailable');
+    const result = data.data;
+    const items = result?.items ?? result;
+    const size = result?.page_size ?? 100;
+    if (!Array.isArray(items) || !Number.isSafeInteger(size) || size < 1 || items.length > size ||
+        (result.page != null && result.page !== page)) throw new Error('incomplete token list');
+    if (page === 1) total = result.total;
+    if (result.total !== total || (total !== undefined && (!Number.isSafeInteger(total) || total < all.length + items.length))) {
+      throw new Error('inconsistent token list');
     }
-    all.push(...items);
-    if (items.length < 100) return all;
+    for (const item of items) {
+      if (typeof item?.id !== 'string' && !Number.isSafeInteger(item?.id)) throw new Error('invalid token id');
+      const id = assertTokenId(item.id);
+      if (seen.has(id) || !Number.isInteger(item.status)) throw new Error('invalid token list');
+      seen.add(id);
+      all.push(item);
+    }
+    if (total !== undefined ? all.length === total : items.length < size) return all;
+    if (!items.length) throw new Error('incomplete token list');
   }
-  throw new Error("token list truncated");
+  throw new Error('token list truncated');
+}
+
+async function readTokenKey(account, tokenId, signal) {
+  const id = assertTokenId(tokenId);
+  const { status, data } = await siteJson(account, '/api/token/' + encodeURIComponent(id) + '/key', {
+    method: 'POST', headers: authHeaders(account), body: {}, signal,
+  });
+  if (status < 200 || status >= 300 || data?.success !== true ||
+      (data.data?.id != null && String(data.data.id) !== id) ||
+      (data.data?.user_id != null && String(data.data.user_id) !== String(account.userId))) return null;
+  return data.data?.key ?? data.data;
 }
 
 async function revealKeys(account, ids) {
@@ -478,7 +360,7 @@ async function setProviderKey(providerId, key) {
 }
 
 async function syncKey(account, paths, cfg) {
-  if (cfg?.enabled === false || cfg?.dryRun || account.enabled === false || account.routeEnabled === false) return { action: "disabled-config" };
+  if (cfg?.enabled === false || cfg?.dryRun || account.enabled === false || account.routeEnabled !== true) return { action: "disabled-config" };
   const providerId = assertProviderId(account.providerId);
   const result = { action: "none", message: "" };
   const provider = findProvider(await readJson(paths.providers, null), providerId);
@@ -677,7 +559,7 @@ async function pollTempQuotaLocked(paths) {
   if (tempQuotaRunning || running) return;
   const cfg = await readJson(paths.accounts, null);
   validateConfig(cfg);
-  const accounts = (cfg?.accounts ?? []).filter((a) => a.enabled !== false && a.tempQuota === true && a.routeEnabled === true);
+  const accounts = (cfg?.accounts ?? []).filter((a) => a.enabled !== false && !manualOnly(a) && a.tempQuota === true && a.routeEnabled === true);
   if (!accounts.length || cfg.enabled === false || cfg.dryRun) return;
   tempQuotaRunning = true;
   try {
@@ -776,7 +658,7 @@ async function recordCheckin(paths, account, outcome, source, today) {
       code: outcome?.code ?? outcome?.outcome ?? "error",
       message: String(outcome?.message ?? "").slice(0, 160),
       rewardQuota: typeof outcome?.rewardQuota === "number" ? outcome.rewardQuota : null,
-      source: source === "manual" ? "manual" : source === "scheduled" ? "scheduled" : "round",
+      source: ['manual', 'scheduled', 'native'].includes(source) ? source : 'round',
     });
     if (doc.records.length > 400) doc.records = doc.records.slice(-400);
     await writeJsonAtomic(paths.history, doc);
@@ -785,27 +667,21 @@ async function recordCheckin(paths, account, outcome, source, today) {
 
 // 单站手动补签：不看签到时段、不受当日自动重试上限限制；
 // 已经拿到确定结果就不重复领取；不碰 key 同步、不碰临时额度、不关 provider。
-async function manualCheckin(paths, providerId) {
+async function manualCheckin(paths, providerId, native) {
   providerId = assertProviderId(providerId);
-  const cfg = await readJson(paths.accounts, null);
-  validateConfig(cfg);
-  const account = (cfg?.accounts ?? []).find((a) => a.providerId === providerId);
-  if (!account) return outcomeOf("error", "unknown-site", `配置里没有 ${providerId}`);
-  if (cfg.enabled === false) return { ...outcomeOf("error", "disabled", "插件全局急停开着，先关掉再补签"), providerId, name: account.name };
-  if (cfg.dryRun) return { ...outcomeOf("error", "dry-run", "dry-run 开着，只计划不执行"), providerId, name: account.name };
-  if (account.enabled === false) return { ...outcomeOf("error", "disabled", "站点在配置里是停用的"), providerId, name: account.name };
-  if (account.checkinEnabled === false) return { ...outcomeOf("error", "disabled", "该站的签到开关是关的"), providerId, name: account.name };
-  const today = accountDay(account, cfg);
-  let state = (await readJson(paths.state, null)) ?? { accounts: {} };
-  state.accounts ??= {};
-  const prev = state.accounts[providerId] ?? {};
-  if (prev.checkinAttempts?.date === today && DEFINITIVE.has(prev.checkin?.outcome)) {
-    return { ...outcomeOf(prev.checkin.outcome, prev.checkin.code ?? prev.checkin.outcome, "今天已经签过，不重复领取", prev.checkin.rewardQuota ?? null), providerId, name: account.name, skipped: true };
-  }
   const lease = await acquireLease(paths);
-  if (!lease) return { ...outcomeOf("error", "busy", "调度器正在跑，等一分钟再试"), providerId, name: account.name };
+  if (!lease) return { ...outcomeOf('error', 'busy', '调度器忙，请稍后再试'), providerId };
   try {
-    state = (await readJson(paths.state, null)) ?? { accounts: {} };
+    const current = await native?.();
+    const cfg = current?.cfg ?? await readJson(paths.accounts, null);
+    validateConfig(cfg);
+    const account = current?.site ?? cfg.accounts.find(a => a.providerId === providerId);
+    if (account?.providerId !== providerId) return outcomeOf('error', 'unknown-site', '账号不存在或已变更');
+    if (cfg.enabled === false || cfg.dryRun || account.enabled === false || manualOnly(account)) {
+      return { ...outcomeOf('error', cfg.dryRun ? 'dry-run' : 'disabled', '签到已关闭'), providerId, name: account.name };
+    }
+    const today = accountDay(account, cfg);
+    const state = (await readJson(paths.state, null)) ?? { accounts: {} };
     state.accounts ??= {};
     const lockedPrevious = state.accounts[providerId] ?? {};
     if (lockedPrevious.checkinAttempts?.date === today && DEFINITIVE.has(lockedPrevious.checkin?.outcome)) {
@@ -815,19 +691,32 @@ async function manualCheckin(paths, providerId) {
     if (existsSync(claimPath(paths, providerId, today))) {
       return { ...outcomeOf("already", "already", "Daily claim already recorded"), providerId, name: account.name, skipped: true };
     }
-    const outcome = await checkin(account, cfg.solver, today, { manual: true })
-      .catch((e) => outcomeOf("error", "network", e.message));
+    if (native) {
+      // The host calls this hook automatically. Respect the old site clock
+      // and retry budget even when it runs before the legacy scheduler.
+      const [h, m] = (account.checkinTime ?? cfg.schedule?.time ?? '00:05').split(':').map(Number);
+      const zone = account.checkinTimeZone || cfg.schedule?.timeZone || 'Asia/Shanghai';
+      if (cfg.accounts.some(a => a.providerId === providerId) &&
+          minutesIn(zone) < h * 60 + m) {
+        return outcomeOf('waiting', 'time', '未到站点签到时间，等待原定时任务');
+      }
+      if (attemptsToday(state, providerId, today) >= MAX_CHECKIN_ATTEMPTS) {
+        return outcomeOf('waiting', 'limit', '已用完今日自动签到次数');
+      }
+      const balance = await fetchBalance(account);
+      if (String(balance.id) !== String(account.userId)) return outcomeOf('error', 'login', '账号身份不符');
+    }
+    const outcome = await checkin(account, null, today);
     const at = new Date().toISOString();
-    state = (await readJson(paths.state, null)) ?? { accounts: {} };
-    state.accounts ??= {};
-    const entry = { ...(state.accounts[providerId] ?? { name: account.name, providerId }) };
-    // Share the scheduler's day ledger without spending its retry budget.
+    if (native) bumpAttempts(state, providerId, today);
+    const entry = { ...state.accounts[providerId], name: account.name, providerId };
     entry.checkinAttempts = { date: today, n: attemptsToday(state, providerId, today) };
-    entry.checkin = { ...outcome, at, manual: true };
-    // 手动补签不动自动重试预算，单独记 manualAttempts
-    const seen = state.accounts[providerId]?.manualAttempts;
-    entry.manualAttempts = { date: today, n: (seen?.date === today ? Number(seen.n) || 0 : 0) + 1 };
-    try { entry.balance = await fetchBalance(account); } catch (e) { entry.balance = { error: e.message }; }
+    entry.checkin = { ...outcome, at, manual: !native };
+    if (!native) {
+      const seen = entry.manualAttempts;
+      entry.manualAttempts = { date: today, n: (seen?.date === today ? Number(seen.n) || 0 : 0) + 1 };
+    }
+    try { entry.balance = await fetchBalance(account); } catch { entry.balance = { error: '余额查询失败' }; }
     state.accounts[providerId] = entry;
     await writeJsonAtomic(paths.state, state);
     // 拿到确定结果就落 claim，别让 60 秒后的定时 pass 再提交一次
@@ -835,7 +724,7 @@ async function manualCheckin(paths, providerId) {
       await mkdir(paths.claims, { recursive: true, mode: 0o700 }).catch(() => {});
       await writeFile(claimPath(paths, providerId, today), at, { mode: 0o600 }).catch(() => {});
     }
-    await recordCheckin(paths, account, outcome, "manual", today);
+    await recordCheckin(paths, account, outcome, native ? 'native' : 'manual', today);
     return { providerId, name: account.name, at, ...outcome };
   } finally {
     await releaseLease(lease);
@@ -922,7 +811,7 @@ async function runOnceLocked(paths, reason) {
       const doneToday = (DEFINITIVE.has(previous.checkin?.outcome) && previous.checkinAttempts?.date === today)
         || existsSync(claimPath(paths, account.providerId, today));
 
-      if (account.checkinEnabled !== false && !deferred && !doneToday && attemptsToday(state, account.providerId, today) < MAX_CHECKIN_ATTEMPTS) {
+      if (!manualOnly(account) && !deferred && !doneToday && attemptsToday(state, account.providerId, today) < MAX_CHECKIN_ATTEMPTS) {
         try { entry.checkin = await checkin(account, cfg.solver, today); }
         catch (e) { entry.checkin = outcomeOf("error", "network", e.message); }
         entry.checkin.at = new Date().toISOString();
@@ -967,7 +856,7 @@ async function pollAccountCheckinsLocked(paths) {
   const cfg = await readJson(paths.accounts, null);
   validateConfig(cfg);
   const accounts = (cfg?.accounts ?? []).filter(
-    (a) => a.enabled !== false && a.checkinEnabled !== false && a.checkinTime);
+    (a) => a.enabled !== false && !manualOnly(a) && a.checkinTime);
   if (!accounts.length || cfg.enabled === false || cfg.dryRun) return;
   const timeZone = cfg.schedule?.timeZone || "Asia/Shanghai";
   const today = todayIn(timeZone);
@@ -1204,7 +1093,7 @@ async function tick(paths) {
     if (minutesIn(timeZone) < hh * 60 + mm) return;
     const claim = join(paths.claims, today);
     const state = await readJson(paths.state, null);
-    const pending = cfg.accounts.filter(a => a.enabled !== false && a.checkinEnabled !== false && !a.checkinTime)
+    const pending = cfg.accounts.filter(a => a.enabled !== false && !manualOnly(a) && !a.checkinTime)
       .filter(a => !DEFINITIVE.has(state?.accounts?.[a.providerId]?.checkin?.outcome)
         || state?.date !== today);
     const retry = pending.some(a => attemptsToday(state, a.providerId, today) < MAX_CHECKIN_ATTEMPTS);
@@ -1226,7 +1115,7 @@ async function tick(paths) {
 }
 
 // ---------------------------------------------------------------------------
-// 插件入口：管理中心 provider 本身为 0 模型；各站点用独立原生 custom provider 路由。
+// 单个原生 provider；兼容目录和旧账号的调度不依赖对外 provider 名。
 // 调度在插件宿主存活期间运行。
 // ---------------------------------------------------------------------------
 let timer = null;
@@ -1237,77 +1126,43 @@ async function server(input) {
     : join(process.env.HOME ?? "/root", ".config", "magpie");
   const paths = pathsOf(directory);
   const hub = hubOf(paths);
-  if (!timer) {
+  const store = accountStore(paths, readJson);
+  const io = { siteJson, fetchBalance, listTokens, readTokenKey, checkinStatus, authHeaders,
+    oldProvider: async id => findProvider(await readJson(paths.providers, null), id),
+    ledger: async id => (await readJson(paths.state, null))?.accounts?.[id],
+    claim: (id, current) => manualCheckin(paths, id, current) };
+  const bindings = createBindings(store, io);
+  const { usage, checkin: nativeCheckin, temporary } = createUsage(bindings, io);
+  const routing = createRouting(bindings, temporary);
+  if (!timer && input?.project?.id === "magpie") {
     timer = setInterval(() => { tick(paths); }, 60_000);
     timer.unref?.();
     setTimeout(() => { tick(paths); }, 5_000).unref?.();
-    log(`已加载，配置目录 ${paths.base}`);
+    log("已加载 NewAPI 2.0.0");
   }
   return {
-    config: async (cfg) => {
+    config: async cfg => {
       cfg.provider ??= {};
-      cfg.provider[PROVIDER] ??= { name: "NewAPI 站点管理", npm: "@ai-sdk/openai-compatible", api: "", models: {} };
+      cfg.provider[PROVIDER] = { ...cfg.provider[PROVIDER], name: 'NewAPI',
+        npm: '@ai-sdk/openai-compatible', api: '', models: {} };
     },
     auth: {
       provider: PROVIDER,
-      methods: [
-        {
-          type: "api",
-          label: "无需登录（配置在 newapi-checkin/accounts.json）",
-          keyless: true,
-          authorize: async () => ({ type: "success", key: "newapi-checkin", metadata: {} }),
-        },
-      ],
-      loader: async () => ({ apiKey: "newapi-checkin", fetch: globalThis.fetch }),
-      usage: async () => {
-        try {
-          const [state, cfg] = await Promise.all([readJson(paths.state, null), readJson(paths.accounts, null)]);
-          const accounts = (cfg?.accounts ?? []).filter((a) => a && a.enabled !== false);
-          const label = { success: "已签", already: "今日已签", inactive: "站点无签到", pending: "未签", waiting: "等待余额下降", captcha: "需要人机验证", error: "失败" };
-          const money = (usd) => (typeof usd === "number" ? `$${usd.toFixed(2)}` : null);
-          let done = 0, rewardUsd = 0, failed = 0;
-          const windows = accounts.map((a) => {
-            const e = state?.accounts?.[a.providerId] ?? {};
-            const c = e.checkin ?? {};
-            let today;
-            try { today = accountDay(a, cfg); } catch { today = todayIn("Asia/Shanghai"); }
-            const fresh = e.checkinAttempts?.date === today;
-            const outcome = fresh ? (c.outcome ?? "pending") : "pending";
-            if (fresh && DEFINITIVE.has(c.outcome)) done++;
-            if (fresh && (c.outcome === "error" || c.outcome === "captcha")) failed++;
-            const quotaPerUsd = Number.isFinite(a.quotaPerUsd) && a.quotaPerUsd > 0 ? a.quotaPerUsd : QUOTA_PER_USD;
-            if (fresh && typeof c.rewardQuota === "number") rewardUsd += c.rewardQuota / quotaPerUsd;
-            const parts = [label[outcome] ?? outcome];
-            const got = fresh && typeof c.rewardQuota === "number" ? money(c.rewardQuota / quotaPerUsd) : null;
-            if (got) parts.push(`奖励 ${got}`);
-            if (typeof e.balance?.balance === "number") parts.push(`余额 $${e.balance.balance.toFixed(2)}`);
-            return { name: a.name || a.providerId, display: parts.join(" · "), aside: false };
-          });
-          const summaryDay = todayIn(cfg?.schedule?.timeZone || "Asia/Shanghai");
-          const bits = [`${summaryDay} 已签 ${done}/${accounts.length}`, `奖励 ${money(rewardUsd) ?? "$0.00"}`];
-          if (failed) bits.push(`待处理 ${failed}`);
-          if (cfg?.dryRun) bits.push("dry-run（只计划不执行）");
-          if (typeof state?.lastRunAt === "string") bits.push(`上次运行 ${state.lastRunAt.replace("T", " ").slice(0, 16)}Z`);
-          return { windows, note: bits.join(" · ") };
-        } catch (e) {
-          return { windows: [], note: `状态读取失败：${String(e?.message ?? e).slice(0, 80)}` };
-        }
-      },
+      same: sameAccount,
+      importFrom: '本机旧版站点清单（manager.mjs manifest，不含凭据）',
+      import: store.importSites,
+      methods: loginMethods(store, io),
+      usage, checkin: nativeCheckin, loader: routing.loader,
     },
-    provider: {
-      id: PROVIDER,
-      models: async () => ({}),
-    },
-    tool: {
-      ...createTools(hub, paths),
-    },
+    provider: { id: PROVIDER, models: routing.models },
+    tool: createTools(hub, paths),
   };
 }
 
-export default { id: PROVIDER, server };
+export default { id: SOURCE, server };
 export const __test = {
   accountDay, rewardOf, validateConfig, solveWafChallenge, releaseLease, readJson,
-  writeJsonAtomic, runMagpie, siteJson, fetchBalance, listTokens, revealKeys, findProvider, syncKey, setProviderKey, adoptCreatedTempProvider, liveProvider, hubOf, createTools,
+  writeJsonAtomic, runMagpie, siteJson, fetchBalance, listTokens, readTokenKey, revealKeys, findProvider, syncKey, setProviderKey, adoptCreatedTempProvider, liveProvider, hubOf, createTools,
   fetchTempQuota,
   checkin,
   manualCheckin,

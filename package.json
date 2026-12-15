@@ -1,7 +1,7 @@
 {
   "name": "magpie-newapi-checkin",
-  "version": "1.1.0",
-  "description": "Magpie plugin: a NewAPI multi-site management hub with one native provider per site, check-in, balances, temporary quota, notices and safe key sync.",
+  "version": "2.0.0",
+  "description": "Native multi-account NewAPI provider for Magpie, with per-site models, balance and daily check-in.",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -11,6 +11,11 @@
   "files": [
     "index.mjs",
     "core.mjs",
+    "accounts.mjs",
+    "login.mjs",
+    "bindings.mjs",
+    "routing.mjs",
+    "usage.mjs",
     "hub.mjs",
     "manager.mjs",
     "README.md",
@@ -21,16 +26,16 @@
     "opencode-plugin",
     "magpie",
     "newapi",
-    "site-management",
+    "multi-account",
     "checkin",
     "provider"
   ],
   "license": "MIT",
   "magpie": {
-    "name": "NewAPI 站点管理",
+    "name": "NewAPI",
     "summary": {
-      "en": "Manage multiple NewAPI sites as separate native providers, with check-ins, balances, temporary quotas and notices.",
-      "zh": "统一管理多个 NewAPI 站点；每站独立原生 provider，并提供签到、余额、临时额度、公告和安全 key 同步。"
+      "en": "Sign in to multiple sites under one NewAPI provider, with separate models, balances and check-ins.",
+      "zh": "一个 NewAPI 供应商，多站点账号，分账号显示模型、余额、临时额度与签到。"
     }
   }
 }

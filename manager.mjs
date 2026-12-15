@@ -7,6 +7,7 @@
 //   magpie-bun manager.mjs history 20
 import { readFile } from "node:fs/promises";
 import { __test } from "./index.mjs";
+import { manifest, manualOnly } from "./accounts.mjs";
 
 const dir = process.env.MAGPIE_CONFIG_DIR || `${process.env.HOME ?? "/root"}/.config/magpie`;
 const paths = __test.pathsOf(dir);
@@ -33,11 +34,11 @@ async function status() {
       providerId: a.providerId,
       name: a.name,
       enabled: a.enabled !== false,
-      checkinEnabled: a.checkinEnabled !== false,
+      checkinEnabled: !manualOnly(a),
       checkinTime: a.checkinTime ?? null,
       tempQuota: a.tempQuota === true,
       date: siteToday,
-      today: fresh ? (c.outcome ?? "pending") : "pending",
+      today: manualOnly(a) ? "manual" : fresh ? (c.outcome ?? "pending") : "pending",
       code: fresh ? (c.code ?? null) : null,
       message: fresh ? (c.message ?? null) : null,
       reward: fresh && typeof c.rewardQuota === "number" ? money(c.rewardQuota / quotaPerUsd) : null,
@@ -93,7 +94,8 @@ async function targets(arg, cmd) {
 }
 
 const [cmd = "status", arg] = process.argv.slice(2);
-if (cmd === "status") out(await status());
+if (cmd === "manifest") out(manifest(await __test.readJson(paths.accounts, null)));
+else if (cmd === "status") out(await status());
 else if (cmd === "history") {
   const h = await read(paths.history, { records: [] });
   out((h.records ?? []).slice(-Number(arg) || -20).reverse());
@@ -108,6 +110,6 @@ else if (cmd === "history") {
   for (const id of ids) results.push(await __test.refreshOne(paths, id));
   out(results);
 } else {
-  console.error("usage: manager.mjs status | checkin <id>|--all | refresh <id>|--all | history [n]");
+  console.error("usage: manager.mjs manifest | status | checkin <id>|--all | refresh <id>|--all | history [n]");
   process.exit(2);
 }

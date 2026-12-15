@@ -1,0 +1,147 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, privateDecrypt } from 'node:crypto';
+import { mkdtemp, rm, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import plugin, { __test as io } from '../index.mjs';
+import { accountStore, modelKey } from '../accounts.mjs';
+
+const siteUrl = 'https://a.example/team/v1/';
+const accessToken = 'nap_local-fixture';
+const inference = 'fixture-inference';
+const pass = 'offline-only-value';
+const pwd = { siteUrl, username: 'local-user', password: pass };
+const at = { siteUrl, userId: '42', accessToken };
+const json = data => Response.json({ success: true, data });
+const single = [{ id: 5, user_id: 42, status: 1 }];
+
+async function setup(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'newapi-login-'));
+  const original = globalThis.fetch;
+  t.after(async () => { globalThis.fetch = original; await rm(directory, { recursive: true, force: true }); });
+  const { auth } = await plugin.server({ directory });
+  const calls = [];
+  const paths = io.pathsOf(directory);
+  const options = {};
+  globalThis.fetch = async (url, init) => {
+    const u = new URL(url);
+    const path = u.pathname.slice('/team'.length);
+    calls.push({ path, u, init });
+    if (options.error) throw new Error(pass + accessToken + inference);
+    if (path === '/api/user/login/encryption-key') return options.encryption?.() ?? json({ enabled: false });
+    if (path === '/api/user/login') return options.login?.() ?? json({ user: { id: 42 }, access_token: accessToken });
+    if (path === '/api/user/self') return options.self?.() ?? json({ id: 42, quota: 0 });
+    if (path === '/api/token/') return options.tokens?.(Number(u.searchParams.get('p'))) ?? json(single);
+    if (path === '/api/token/5/key') return options.key?.() ?? json({ key: inference });
+    throw new Error('unexpected endpoint');
+  };
+  async function login(inputs, method = inputs.username ? 0 : 1, signal) {
+    calls.length = 0;
+    const start = await auth.methods[method].authorize(inputs);
+    assert.equal(start.method, 'auto');
+    const result = await start.callback(undefined, { signal });
+    assert.ok(!JSON.stringify(result).includes(pass));
+    if (result.type === 'failed') {
+      assert.ok(!JSON.stringify(result).includes(accessToken));
+      assert.ok(!JSON.stringify(result).includes(inference));
+    }
+    return result;
+  }
+  return { auth, calls, options, paths, login, directory, store: accountStore(paths, io.readJson) };
+}
+
+test('masked login methods use the same identity; only selected existing key and AT persist', async t => {
+  const { auth, login, calls, directory, store } = await setup(t);
+  assert.equal(auth.methods.length, 2);
+  for (const m of auth.methods) assert.equal(m.prompts.filter(p => p.type === 'password').length, 1);
+  const a = await login(pwd);
+  assert.equal(a.type, 'success');
+  assert.deepEqual(calls.map(c => c.init.method), ['GET', 'POST', 'GET', 'GET', 'POST']);
+  assert.ok(calls.every(c => c.init.redirect === 'error' && c.u.origin === 'https://a.example' && c.u.pathname.startsWith('/team/api/')));
+  assert.equal(JSON.parse(calls[1].init.body).password, pass);
+  assert.ok(calls.slice(2).every(c => c.init.headers.Authorization === 'Bearer ' + accessToken && c.init.headers['New-Api-User'] === '42'));
+  const b = await login(at);
+  assert.equal(b.type, 'success');
+  assert.equal(b.metadata.tokenId, '5');
+  assert.equal(b.metadata.modelKey, 'sk-' + inference);
+  assert.equal(b.access, accessToken);
+  assert.equal(auth.same(a, b), true);
+  assert.deepEqual(calls.map(c => c.path), ['/api/user/self', '/api/token/', '/api/token/5/key']);
+  assert.deepEqual(await readdir(directory), []);
+  const restored = await store.resolve(JSON.parse(JSON.stringify(b)));
+  assert.equal(restored.site.siteUrl, 'https://a.example/team');
+  assert.equal(restored.key, b.metadata.modelKey);
+});
+
+test('RSA-OAEP/SHA256 when required; no plaintext downgrade on malformed encryption config', async t => {
+  const { login, calls, options } = await setup(t);
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  options.encryption = () => json({ enabled: true, kid: 'fixture', public_key: publicKey.export({ type: 'spki', format: 'pem' }) });
+  assert.equal((await login(pwd)).type, 'success');
+  const body = JSON.parse(calls[1].init.body);
+  assert.ok(!calls[1].init.body.includes(pass));
+  assert.equal(body.encryption_key_id, 'fixture');
+  assert.equal(privateDecrypt({ key: privateKey, oaepHash: 'sha256' }, Buffer.from(body.password_encrypted, 'base64')).toString(), pass);
+  options.encryption = () => json({ enabled: true, kid: 'fixture' });
+  assert.equal((await login(pwd)).type, 'failed');
+  assert.equal(calls.length, 1);
+});
+
+test('failed login, interactive verification, missing credentials and identity mismatches stop before token access', async t => {
+  const { login, calls, options } = await setup(t);
+  for (const answer of [{ success: false, message: pass }, { success: true, data: { id: 42 } },
+    { success: true, data: { require_2fa: true, id: 42, access_token: accessToken } }]) {
+    options.login = () => Response.json(answer);
+    assert.equal((await login(pwd)).type, 'failed');
+    assert.equal(calls.length, 2);
+  }
+  delete options.login;
+  for (const answer of [() => json({ id: 43 }), () => json({ quota: 10 }), () => new Response(pass, { status: 403 })]) {
+    options.self = answer;
+    for (const input of [at, pwd]) {
+      assert.equal((await login(input)).type, 'failed');
+      assert.equal(calls.at(-1).path, '/api/user/self');
+    }
+  }
+  options.error = true;
+  for (const input of [at, pwd]) assert.equal((await login(input)).type, 'failed');
+});
+
+test('ambiguity across pages never reads any key; explicit token ID reads only that key', async t => {
+  const { login, calls, options } = await setup(t);
+  options.tokens = page => json({ page, total: 2, page_size: 1, items: [{ id: page + 3, status: 1 }] });
+  assert.match((await login(at)).error, /多个/);
+  assert.equal(calls.filter(c => c.init.method !== 'GET').length, 0);
+  assert.equal((await login({ ...at, tokenId: '5' })).type, 'success');
+  assert.deepEqual(calls.filter(c => c.init.method === 'POST').map(c => c.path), ['/api/token/5/key']);
+  assert.equal((await login({ ...at, tokenId: '9' })).type, 'failed');
+  assert.ok(calls.every(c => c.init.method === 'GET'));
+  for (const items of [[], [{ id: 5, status: 2 }], [{ id: 5, status: 1, expired_time: 1 }],
+    [{ id: 5, status: 1, user_id: 6 }], [...single, ...single], { items: [], total: 1 }, { items: single, total: 0 }]) {
+    options.tokens = () => json(items);
+    assert.equal((await login(at)).type, 'failed');
+    assert.ok(calls.every(c => c.init.method === 'GET'));
+  }
+});
+
+test('reject management tokens, mismatched key response, masks and invalid inputs without side effects', async t => {
+  const { login, calls, options, paths } = await setup(t);
+  assert.equal(modelKey('sk-legacy-fixture', 'legacy-fixture'), null);
+  for (const key of [accessToken, 'sk-' + accessToken, 'sk-****', 'nap_unrelated', '']) {
+    options.key = () => json({ key });
+    assert.equal((await login(at)).type, 'failed');
+  }
+  options.key = () => json({ id: 9, key: inference });
+  assert.equal((await login(at)).type, 'failed');
+  for (const patch of [{ siteUrl: 'http://a.example' }, { siteUrl: 'https://x:y@a.example' }, { siteUrl: 'https://a.example?query=1' },
+    { accessToken: 'sk-invalid' }, { tokenId: '../5' }, { userId: '0' }, { userId: '' }]) {
+    assert.equal((await login({ ...at, ...patch })).type, 'failed');
+    assert.equal(calls.length, 0);
+  }
+  assert.equal((await login(at, 1, AbortSignal.abort())).type, 'failed');
+  assert.equal(calls.length, 0);
+  await io.writeJsonAtomic(paths.accounts, { dryRun: true, accounts: [] });
+  assert.equal((await login(pwd)).type, 'failed');
+  assert.equal(calls.length, 0);
+});

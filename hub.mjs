@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { accountDay, assertProviderId, noticeKey, siteBase, validateConfig } from './core.mjs';
+import { manualOnly } from './accounts.mjs';
 
 const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
 const SITE_FIELDS = new Set(['providerId', 'siteUrl', 'userId', ...EDITABLE]);
@@ -51,7 +52,7 @@ export function createHub(io) {
         return {
           providerId: a.providerId, name: a.name || a.providerId, siteUrl: siteBase(a), userId: String(a.userId),
           accessTokenConfigured: Boolean(a.accessToken), apiKeyConfigured: Boolean(a.apiKey), proxyConfigured: Boolean(a.proxy),
-          enabled: a.enabled !== false, checkinEnabled: a.checkinEnabled !== false,
+          enabled: a.enabled !== false, checkinEnabled: !manualOnly(a),
           routeEnabled: a.routeEnabled ?? null, noticeEnabled: a.noticeEnabled !== false,
           checkinTime: a.checkinTime ?? null, checkinTimeZone: a.checkinTimeZone || cfg.schedule?.timeZone || 'Asia/Shanghai',
           tempQuota: a.tempQuota === true, hasProvider: Boolean(provider),

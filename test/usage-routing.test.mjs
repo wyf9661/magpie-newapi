@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import plugin, { __test as io } from '../index.mjs';
+import { manifest, signInRecord } from '../accounts.mjs';
+
+const ok = data => Response.json({ success: true, data });
+const expires = Math.floor(Date.now() / 1000) + 86400;
+const site = id => ({ providerId: id, name: 'Site ' + id, siteUrl: 'https://' + id + '.example',
+  userId: '42', accessToken: 'local-management-' + id });
+const signed = a => signInRecord(a, { key: 'local-model-' + a.providerId, tokenId: 5 });
+const field = (card, name) => card.windows.find(w => w.name === name)?.display;
+
+async function setup(t, accounts = []) {
+  const directory = await mkdtemp(join(tmpdir(), 'newapi-account-'));
+  const paths = io.pathsOf(directory);
+  const cfg = { accounts, schedule: { time: '00:00', timeZone: 'Asia/Shanghai' } };
+  const save = () => io.writeJsonAtomic(paths.accounts, cfg);
+  await save();
+  const hooks = await plugin.server({ directory });
+  const calls = [];
+  const mocks = {};
+  const original = globalThis.fetch;
+  t.after(async () => { globalThis.fetch = original; await rm(directory, { recursive: true, force: true }); });
+  globalThis.fetch = async (url, init) => {
+    const u = new URL(url);
+    const id = u.hostname.split('.')[0];
+    const path = u.pathname;
+    const headers = new Headers(init.headers);
+    const call = { path, id, method: init.method, headers, init };
+    calls.push(call);
+    if (mocks[path]) return mocks[path](call);
+    if (path === '/api/user/self') return ok({ id: 42, quota: id === 'a' ? 750000 : 2000000, used_quota: 125000 });
+    if (path === '/api/user/checkin') return init.method === 'GET' ? ok({ checked_in_today: false }) : ok({ quota_awarded: 25000 });
+    if (path === '/api/token/') return ok([{ id: 5, status: 1, user_id: 42 }]);
+    if (path === '/api/token/5/key') return ok({ key: 'local-model-' + id });
+    if (path === '/v1/models') return ok([{ id: 'common' }, { id: 'only-' + id }, 'common', 'newapi/bad', '__proto__',
+      'local-management-' + id, 'sk-local-model-' + id, 'line\nbreak']);
+    if (path === '/v1/chat/completions') return new Response(null, { status: 204 });
+    throw new Error('unhandled offline fixture');
+  };
+  const list = (auth, refresh = false) => hooks.provider.models({}, { auth, refresh });
+  const card = async auth => hooks.auth.usage(async () => auth, { models: await list(auth) });
+  const claim = auth => hooks.auth.checkin(async () => auth);
+  const refs = () => hooks.auth.import([JSON.stringify(manifest(cfg))]);
+  return { hooks, cfg, save, paths, calls, mocks, list, card, claim, refs };
+}
+
+// No external transport, no prompts: exercise only the plugin's dispatch decision.
+function dispatch(loader, model, base = loader.baseURL) {
+  return loader.fetch(base + '/chat/completions', { method: 'POST', body: JSON.stringify({ model }),
+    headers: { Authorization: 'Bearer incoming', Cookie: 'private', 'New-Api-User': 'wrong', 'x-api-key': 'wrong' } });
+}
+
+test('separate balances, usage, rewards, grants and bonus; reads do not submit or modify history', async t => {
+  const a = site('a'), b = { ...site('b'), quotaPerUsd: 1000000 };
+  const { mocks, card, paths, calls } = await setup(t, [a, b]);
+  mocks['/api/user/checkin'] = ({ id }) => ok(id === 'a' ? {
+    stats: { checked_in_today: true, records: [{ checkin_date: io.accountDay(a, {}), quota_awarded: 50000 }] },
+    grants: { available: 500000, records: [{ available: 500000, expires_at: expires }] },
+  } : { checked_in_today: false, active_bonus: { status: 'active', remaining_amount: 250000, expire_at: expires } });
+  const [ca, cb] = await Promise.all([card(signed(a)), card(signed(b))]);
+  assert.equal(ca.balance, '$1.50'); assert.equal(cb.balance, '$2.00');
+  assert.equal(field(ca, '累计用量'), '$0.25'); assert.equal(field(cb, '累计用量'), '$0.125');
+  assert.equal(field(ca, '签到'), '已签到 +$0.10'); assert.equal(field(cb, '签到'), '今日未签');
+  assert.equal(field(ca, '临时额度'), '$1.00'); assert.equal(field(cb, '临时额度'), '$0.25');
+  assert.equal(ca.windows.find(w => w.name === '临时额度').resetsAt, new Date(expires * 1000).toISOString());
+  assert.match(field(ca, '模型'), /2 个.*only-a/); assert.match(field(cb, '模型'), /2 个.*only-b/);
+  assert.doesNotMatch(JSON.stringify([ca, cb]), /local-(model|management)/);
+  assert.ok(calls.every(c => c.method === 'GET'));
+  assert.deepEqual(await readdir(paths.base), ['accounts.json']);
+});
+
+test('manual-only and disabled stay closed through native hook, legacy manual and scheduled paths', async t => {
+  const a = { ...site('anyrouter'), checkinEnabled: false, checkinTime: '00:00', routeEnabled: true, tempQuota: true };
+  const b = { ...site('b'), checkinEnabled: false, checkinTime: '00:00' };
+  const { hooks, claim, list, paths, calls, mocks, save, cfg, card, refs } = await setup(t, [a, b]);
+  const records = await refs();
+  for (const auth of records) assert.equal((await claim(auth)).outcome, 'inactive');
+  assert.equal((await io.manualCheckin(paths, 'anyrouter')).code, 'disabled');
+  a.checkinEnabled = true; await save();
+  await io.pollAccountCheckins(paths);
+  assert.equal((await claim(records[0])).outcome, 'inactive');
+  assert.equal((await claim(signed({ ...site('alias'), siteUrl: 'https://anyrouter.top' }))).outcome, 'inactive');
+  assert.equal(calls.length, 0);
+  mocks['/api/user/checkin'] = () => ok({ checked_in_today: false,
+    grants: { available: 250000, records: [{ available: 250000, expires_at: expires }] } });
+  const manualCard = await card(records[0]);
+  assert.equal(field(manualCard, '签到'), '今日未签 · 手动');
+  assert.equal(field(manualCard, '临时额度'), '$0.50');
+  const manualModels = await list(signed(a));
+  assert.ok(manualModels['only-anyrouter']);
+  assert.ok(calls.some(c => c.method === 'POST' && c.path === '/api/token/5/key'));
+  assert.ok(!calls.some(c => c.method === 'POST' && c.path.includes('checkin')));
+  cfg.dryRun = true; await save(); calls.length = 0;
+  assert.equal((await claim(signed(site('c')))).outcome, 'inactive');
+  assert.ok((await card(signed(site('c')))).error);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await readdir(paths.base), ['accounts.json']);
+});
+
+test('shared lock and per-account claims make host, manual and legacy scheduling idempotent', async t => {
+  const a = { ...site('a'), checkinTime: '00:00' };
+  const { claim, refs, paths, calls } = await setup(t, [a]);
+  const [ref] = await refs();
+  const prior = { providerId: 'untouched', outcome: 'already' };
+  await io.writeJsonAtomic(paths.history, { records: [prior] });
+  const lock = await io.acquireLease(paths);
+  try { assert.equal((await claim(ref)).outcome, 'failed'); } finally { await io.releaseLease(lock); }
+  assert.equal(calls.length, 0);
+  const first = await claim(ref);
+  assert.equal(first.outcome, 'claimed'); assert.equal(first.credit, 0.05);
+  assert.equal((await claim(signed(a))).outcome, 'done');
+  assert.ok((await io.manualCheckin(paths, 'a')).skipped);
+  await io.pollAccountCheckins(paths);
+  const b = signed(site('b'));
+  assert.equal((await claim(b)).outcome, 'claimed');
+  assert.equal((await claim(b)).outcome, 'done');
+  const { records } = await io.readJson(paths.history);
+  assert.deepEqual(records[0], prior);
+  assert.deepEqual(records.slice(1).map(i => i.providerId), ['a', 'native-' + b.uid]);
+  assert.ok(records.slice(1).every(i => i.source === 'native'));
+  assert.equal((await readdir(paths.claims)).length, 2);
+  assert.equal(calls.filter(c => c.method === 'POST').length, 2);
+  for (const f of [paths.state, paths.history]) assert.doesNotMatch(await readFile(f, 'utf8'), /local-(management|model)/);
+});
+
+test('identity failure, unknown status and verification challenge never submit, leak or reset the budget', async t => {
+  const { claim, card, mocks, calls, paths } = await setup(t);
+  const a = signed(site('a'));
+  mocks['/api/user/self'] = () => ok({ id: 43, quota: 900000 });
+  assert.match((await card(a)).error, /不符/);
+  assert.equal((await claim(a)).outcome, 'failed');
+  assert.ok(!calls.some(c => c.path.endsWith('/checkin')));
+  delete mocks['/api/user/self'];
+  mocks['/api/user/checkin'] = () => ok({ checked_in_today: null });
+  assert.equal((await claim(a)).outcome, 'failed');
+  mocks['/api/user/checkin'] = () => Response.json({ success: false, message: 'captcha local-management-a' }, { status: 403 });
+  assert.equal((await claim(a)).outcome, 'captcha');
+  mocks['/api/user/checkin'] = () => { throw new Error('local-management-a'); };
+  assert.equal((await claim(a)).outcome, 'failed');
+  assert.equal((await claim(a)).outcome, 'ineligible');
+  assert.ok(!calls.some(c => c.method === 'POST'));
+  assert.doesNotMatch(await readFile(paths.history, 'utf8'), /local-management/);
+});
+
+test('merged directory never authorizes a different site; cache, headers and destinations are isolated', async t => {
+  const { hooks, list, calls, mocks } = await setup(t);
+  let a = signed(site('a'));
+  const b = signed(site('b'));
+  const [one, two] = await Promise.all([list(a), list(b)]);
+  assert.deepEqual(Object.keys(one), ['common', 'only-a']); assert.deepEqual(Object.keys(two), ['common', 'only-b']);
+  assert.doesNotMatch(JSON.stringify([one, two]), /local-|https|newapi\//);
+  const left = await hooks.auth.loader(async () => a), right = await hooks.auth.loader(async () => b);
+  assert.equal(left.baseURL, 'https://a.example/v1'); assert.equal(right.baseURL, 'https://b.example/v1');
+  await Promise.all([dispatch(left, 'common'), dispatch(right, 'common'), dispatch(right, 'only-b')]);
+  await assert.rejects(dispatch(left, 'only-b')); await assert.rejects(dispatch(right, 'only-a'));
+  await assert.rejects(dispatch(left, 'common', right.baseURL));
+  mocks['/v1/models'] = () => { throw new Error('offline'); };
+  assert.deepEqual(await list(a, true), {});
+  await assert.rejects(dispatch(left, 'common'));
+  a = b;
+  await assert.rejects(dispatch(left, 'common'));
+  assert.equal(calls.filter(c => c.method === 'POST').length, 3);
+  for (const c of calls) {
+    assert.equal(c.headers.get('authorization'), 'Bearer sk-local-model-' + c.id);
+    assert.equal(c.init.redirect, 'error');
+    for (const h of ['cookie', 'new-api-user', 'x-api-key']) assert.ok(!c.headers.has(h));
+  }
+});
+
+test('legacy reference: unique key in memory, no key copied from provider or exposed on ambiguous refresh', async t => {
+  const a = site('a');
+  const { refs, list, hooks, card, mocks, calls, paths, save } = await setup(t, [a]);
+  const [ref] = await refs();
+  const provider = { id: 'a', chat: a.siteUrl + '/v1', key: 'sk-wrong-key' };
+  await io.writeJsonAtomic(paths.providers, { providers: [provider] });
+  assert.deepEqual(await list(ref), {});
+  assert.ok(!calls.some(c => c.path === '/v1/models'));
+  provider.key = 'sk-local-model-a'; await io.writeJsonAtomic(paths.providers, { providers: [provider] });
+  assert.deepEqual(Object.keys(await list(ref, true)), ['common', 'only-a']);
+  const loader = await hooks.auth.loader(async () => ref);
+  await dispatch(loader, 'only-a');
+  mocks['/api/token/'] = () => ok([{ id: 5, status: 1 }, { id: 6, status: 1 }]);
+  mocks['/api/user/models'] = () => ok(['not-routable']);
+  calls.length = 0;
+  assert.deepEqual(await list(ref, true), {}); await assert.rejects(dispatch(loader, 'only-a'));
+  assert.match(field(await card(ref), '模型'), /待绑定.*not-routable/);
+  assert.ok(!calls.some(c => c.method === 'POST'));
+  assert.doesNotMatch(JSON.stringify(ref), /local-/);
+  assert.deepEqual(await io.readJson(paths.providers), { providers: [provider] });
+  a.userId = '43'; await save();
+  assert.deepEqual(await list(ref), {}); await assert.rejects(dispatch(loader, 'common'));
+});
+
+test('temporary balance enforces threshold and expiry during listing and after loader is cached', async t => {
+  const a = { ...site('a'), tempQuota: true, tempQuotaMinUsd: 0.5 };
+  const { list, hooks, mocks, calls, save } = await setup(t, [a]);
+  let available = 250000, expiry = expires;
+  mocks['/api/user/checkin'] = () => ok({ grants: { available, records: [{ available, expires_at: expiry }] } });
+  const auth = signed(a);
+  assert.equal(Object.keys(await list(auth)).length, 2);
+  const loader = await hooks.auth.loader(async () => auth);
+  available--; await assert.rejects(dispatch(loader, 'common'));
+  available++; expiry = 1;
+  assert.deepEqual(await list(auth), {}); await assert.rejects(dispatch(loader, 'common'));
+  a.routeEnabled = false; await save();
+  assert.deepEqual(await list(auth), {}); await assert.rejects(dispatch(loader, 'common'));
+  assert.ok(calls.every(c => c.method === 'GET'));
+});
