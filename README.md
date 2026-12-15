@@ -34,8 +34,8 @@
 ## 本地开发与验证
 
 ```sh
-node --test test/*.test.mjs
-bun test test/*.test.mjs
+npm test
+npm run test:bun
 npm pack --dry-run
 node test/host-integration.mjs /path/to/magpie/internal/plugin/host.js
 ```
