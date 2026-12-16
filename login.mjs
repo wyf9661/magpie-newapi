@@ -1,6 +1,7 @@
 import { constants, createPublicKey, publicEncrypt } from 'node:crypto';
-import { identity, modelKey, signInRecord, siteProviderId } from './accounts.mjs';
+import { apiKeyRecord, identity, modelKey, signInRecord, siteProviderId } from './accounts.mjs';
 import { siteBase, validateConfig } from './core.mjs';
+import { catalog } from './routing.mjs';
 
 // Only local, fixed explanations may cross the host's error/log boundary.
 class LoginError extends Error {}
@@ -112,5 +113,31 @@ export function loginMethods(store, io, fixedSite, providerId = siteProviderId(f
     method('at', 'AT + 用户 ID 登录', [hidden('accessToken', '系统访问令牌 AT（非模型 key）'),
       { type: 'text', key: 'userId', message: '绑定的站点用户 ID', validate: v => validId(text(v)) ? undefined : '请输入有效的数字用户 ID' },
     ]),
+    { type: 'api', label: '添加独立 API key（保留原账号登录）', prompts: [
+      hidden('apiKey', '本站模型 API key（不是管理 AT，不创建或修改站点令牌）'),
+      { type: 'text', key: 'label', message: 'key 备注（可留空）',
+        validate: v => typeof v === 'string' && v.length <= 60 && !/[\p{Cc}\p{Cf}]/u.test(v) ? undefined : '备注过长或含特殊控制字符' },
+    ], authorize: async (inputs = {}, { signal } = {}) => {
+      try {
+        signal?.throwIfAborted();
+        const cfg = await store.config();
+        const current = await store.legacy(identity(fixedSite).uid);
+        if (cfg.enabled === false || cfg.dryRun || !current || current.enabled === false ||
+            current.providerId !== fixedSite.providerId || providerId !== siteProviderId(fixedSite)) fail('站点配置已变更或停用，未添加 key。');
+        const key = modelKey(text(inputs.apiKey), current.accessToken);
+        if (!key) fail('请输入本站的模型 API key，不能使用管理 AT。');
+        const record = apiKeyRecord({ ...current, nativeProviderId: providerId }, key, inputs.label ?? '');
+        const timeout = AbortSignal.timeout(9000);
+        const response = await fetch(`${siteBase(current)}/v1/models`, { method: 'GET', redirect: 'error',
+          headers: { Accept: 'application/json', Authorization: `Bearer ${key}` },
+          ...(current.proxy ? { proxy: current.proxy } : {}), signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+        if (!response.ok) fail('该 key 的模型目录未通过验证，原登录未改动。');
+        const doc = await response.json();
+        if (doc?.success === false || doc?.error || !catalog(doc?.data ?? doc?.models ?? doc,
+          { site: { ...current, accessToken: '' }, key }, providerId).size) fail('该 key 未返回可用模型，原登录未改动。');
+        signal?.throwIfAborted();
+        return record;
+      } catch (e) { return failed(e); }
+    } },
   ];
 }

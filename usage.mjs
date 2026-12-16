@@ -9,6 +9,8 @@ const money = value => '$' + value.toFixed(4).replace(/(\.\d{2}\d?)0$/, '$1').re
 const unit = site => site.quotaPerUsd ?? 500000;
 const row = (name, display, extra) => ({ name, display, used: null, ...extra });
 const inactive = { outcome: 'inactive', message: '自动签到已关闭，请在站点手动签到' };
+const keyActions = [{ id: 'show-api-key', label: '查看 API key',
+  confirm: '仅在你确认后显示当前模型 API key；请避开屏幕共享，勿将 key 发到聊天或日志。' }];
 
 function quota(payload) {
   try { return payload?.grants !== undefined ? summarizeGrants(payload.grants) : summarizeBonus(payload); }
@@ -42,7 +44,7 @@ async function modelText(io, context, provider, signal) {
 export function createUsage(store, io) {
   const status = (c, signal) => io.checkinStatus(c.site, accountDay(c.site, c.cfg), signal);
   async function temporary(c, signal) {
-    if (!c.enabled) return null;
+    if (!c.enabled || c.keyOnly) return null;
     return quota((await status(c, signal)).payload);
   }
 
@@ -52,8 +54,21 @@ export function createUsage(store, io) {
     catch { return { error: '账号绑定已变更，请重新登录' }; }
     const { site, cfg, checkable, enabled } = context;
     const windows = [];
-    const card = { user: identity(site).accountId, plan: site.name, windows };
+    const card = { user: context.keyOnly ? context.accountId : identity(site).accountId, plan: context.keyOnly ? '独立 API key' : site.name, windows };
     if (!enabled) return { ...card, error: cfg.dryRun ? '试运行，未查询站点' : '账号已停用' };
+    card.actions = keyActions;
+    if (context.keyOnly) {
+      // Ask only what this supplied key is entitled to read. Never attach the
+      // configured user's AT or user ID to an independent key's requests.
+      const response = await io.siteJson(site, '/api/usage/token', { signal,
+        headers: { Accept: 'application/json', Authorization: `Bearer ${context.key}` } }).catch(() => null);
+      const available = response?.status === 200 && response.data?.success === true ? response.data?.data?.total_available : undefined;
+      if (typeof available === 'number' && Number.isFinite(available)) card.balance = money(available / unit(site));
+      else windows.push(row('余额', '本站未提供此 key 的余额，未知不记为 0'));
+      windows.push(row('签到', '独立 key 不参与账号签到'));
+      windows.push(row('模型', await modelText(io, context, provider, signal)));
+      return card;
+    }
     const today = accountDay(site, cfg);
     const saved = await io.ledger(site.providerId).catch(() => null);
     const prior = saved?.checkinAttempts?.date === today ? saved.checkin : null;
@@ -102,5 +117,15 @@ export function createUsage(store, io) {
       return { outcome, message: result.message, credit: Math.max(0, result.rewardQuota ?? 0) / unit(c.site) };
     } catch { return { outcome: 'failed', message: '未能确认账号或签到结果，请检查站点记录' }; }
   }
-  return { usage, checkin, temporary };
+  async function action(getAuth, _provider, { id, signal } = {}) {
+    if (id !== 'show-api-key') throw new Error('未知操作');
+    // The regular usage card never contains a key. Resolve/revalidate only on
+    // this explicit, confirmed action; the host returns it without logging it.
+    const c = await store.resolve(await getAuth(), { discover: true, signal });
+    if (!c.enabled) return { message: '账号已停用，未显示 key。' };
+    if (!c.key) return { message: '未找到可确认归属的模型 key，请登录或添加独立 key。' };
+    if (c.key.length > 300) return { message: '当前 Magpie 展示长度不足，请在站点查看完整 key。' };
+    return { message: c.key };
+  }
+  return { usage, checkin, temporary, action };
 }

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import plugin, { __test as io } from '../index.mjs';
 import { accountStore, identity, manifest, manualOnly, siteProviderId, siteAssignments } from '../accounts.mjs';
+import { NEWAPI_ICON, siteLabel } from '../presentation.mjs';
 
 function sample(n) {
   return { providerId: n ? 'site-' + n : 'anyrouter', siteUrl: 'https://s' + n + '.example/v1/',
@@ -36,7 +37,12 @@ test('each configured site has its own provider id and no aggregate NewAPI place
   assert.equal(plugin.id, 'newapi-checkin');
   assert.equal(hooks.provider.id, id);
   assert.equal(hooks.auth.provider, id);
-  assert.equal(hooks.auth.single, true);
+  assert.equal(hooks.auth.single, false);
+  assert.equal(config.provider[id].name, siteLabel(first));
+  assert.equal(config.provider[id].website, 'https://s0.example');
+  assert.equal(hooks.auth.icon, NEWAPI_ICON);
+  assert.ok(NEWAPI_ICON.startsWith('data:image/svg+xml,'));
+  assert.ok(!config.provider[id].name.includes(identity(first).uid.slice(0, 6)));
   assert.ok(!hooks.auth.methods.some(m => m.keyless || m.label.includes('无需登录')));
   assert.deepEqual(await hooks.provider.models({}, {}), {});
 });

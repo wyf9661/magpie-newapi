@@ -15,6 +15,7 @@ import { loginMethods, ownedEnabledTokens } from "./login.mjs";
 import { createBindings } from './bindings.mjs';
 import { createRouting } from './routing.mjs';
 import { createUsage } from './usage.mjs';
+import { NEWAPI_ICON, siteLabel } from './presentation.mjs';
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const HTTP_TIMEOUT_MS = 30000;
 const MAGPIE_BIN = process.env.MAGPIE_BIN || "/opt/magpie/bin/magpie";
@@ -1188,30 +1189,31 @@ async function server(input, options = {}, slot = 0) {
     ledger: async id => (await readJson(paths.state, null))?.accounts?.[id],
     claim: (id, current) => manualCheckin(paths, id, current) };
   const bindings = createBindings(store, io);
-  const { usage, checkin: nativeCheckin, temporary } = createUsage(bindings, io);
+  const { usage, checkin: nativeCheckin, temporary, action } = createUsage(bindings, io);
   const routing = createRouting(bindings, temporary, providerId);
   if (!timer && input?.project?.id === "magpie") {
     timer = setInterval(() => { tick(paths); }, 60_000);
     timer.unref?.();
     setTimeout(() => { tick(paths); }, 5_000).unref?.();
-    log("已加载 NewAPI 2.1.1（站点独立 provider）");
+    log("已加载 NewAPI（站点独立 provider）");
   }
   return {
     config: async cfg => {
       cfg.provider ??= {};
-      const host = new URL(siteBase(site)).hostname;
-      const label = site.name && site.name !== host ? `${site.name} · ${host}` : host;
-      cfg.provider[providerId] = { ...cfg.provider[providerId], name: `${label} · ${identity(site).uid.slice(0, 6)}`,
+      cfg.provider[providerId] = { ...cfg.provider[providerId], name: siteLabel(site), website: siteBase(site),
         npm: '@ai-sdk/openai-compatible', api: '', models: {} };
     },
     auth: {
       provider: providerId,
-      single: true,
+      icon: NEWAPI_ICON,
+      // Management login remains one identity; explicit API keys are separate
+      // accounts. A new key must not overwrite the site's existing login.
+      single: false,
       same: sameAccount,
       importFrom: '旧版 NewAPI 站点清单或聚合账号（仅迁入可核验的本站身份）',
       import: store.importSites,
       methods: loginMethods(store, io, site, providerId),
-      usage, checkin: nativeCheckin, loader: routing.loader,
+      usage, checkin: nativeCheckin, action, loader: routing.loader,
     },
     provider: { id: providerId, models: routing.models },
     ...(slot === 0 ? { tool: createTools(hub, paths) } : {}),

@@ -15,7 +15,7 @@ export function catalog(rows, context, providerId) {
     const id = typeof row === 'string' ? row : row?.id;
     if (typeof id !== 'string' || !id || id.length > 256 || /[\s\p{Cc}\p{Cf}?#\\]/u.test(id) ||
         Object.hasOwn(Object.prototype, id) || /^(?:sk-|nap_|(?:plugin:)?newapi\/)/i.test(id) ||
-        (context.key && id.includes(context.key.slice(3))) || id.includes(context.site.accessToken)) continue;
+        (context.key && id.includes(context.key.slice(3))) || (context.site.accessToken && id.includes(context.site.accessToken))) continue;
     // Model IDs stay bare within this site's provider; no site URL or key
     // enters the model record, and the loader supplies this site's endpoint.
     models.set(id, { id, name: id, providerID: providerId, api: { id, npm: SDK }, status: 'active' });
@@ -35,7 +35,9 @@ export function createRouting(store, temporary, providerId) {
 
   async function eligible(context, signal) {
     if (!context.routable) return false;
-    if (context.site.tempQuota !== true) return true;
+    // An explicitly supplied key is a separate inference credential. The
+    // management user's temporary grant is not evidence of this key's quota.
+    if (context.keyOnly === true || context.site.tempQuota !== true) return true;
     if (!context.enabled) return false;
     const q = await temporary(context, signal);
     const threshold = (context.site.tempQuotaMinUsd ?? 0.5) * (context.site.quotaPerUsd ?? 500000);
