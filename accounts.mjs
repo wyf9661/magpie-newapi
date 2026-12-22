@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { assertProviderId, siteBase, validateConfig } from './core.mjs';
+import { siteLabel } from './presentation.mjs';
 
 export const LEGACY_PROVIDER = 'newapi';
 export const SOURCE = 'newapi-checkin';
@@ -28,45 +29,9 @@ export function modelKey(value, management) {
   return `sk-${raw}`;
 }
 
-export function apiKeyIdentity(site, key) {
-  const normalized = modelKey(key, site.accessToken);
-  if (!normalized || normalized !== key) throw new Error('invalid inference key');
-  const siteUid = identity(site).uid;
-  const uid = createHash('sha256').update(`${siteUid}\napi-key\n${key}`).digest('hex');
-  return { uid, siteUid };
-}
-
-function keyAccountIdentity(auth) {
-  const m = auth?.metadata;
-  if (m?.source !== SOURCE || m.keyOnly !== true || m.reference !== false ||
-      typeof m.providerId !== 'string' || !['api', 'success'].includes(auth.type)) {
-    throw new Error('invalid inference account');
-  }
-  const result = apiKeyIdentity(m, auth.key);
-  if (result.uid !== m.uid || result.siteUid !== m.siteUid) throw new Error('inference account identity conflict');
-  return result;
-}
-
-export function apiKeyRecord(site, key, label = '') {
-  const { uid, siteUid } = apiKeyIdentity(site, key);
-  if (typeof label !== 'string' || label.length > 60 || /[\p{Cc}\p{Cf}]/u.test(label)) throw new Error('invalid key label');
-  const provider = siteProviderId(site);
-  return { type: 'success', provider, key, metadata: {
-    source: SOURCE, providerId: provider, siteUrl: siteBase(site), userId: String(site.userId),
-    legacyId: site.providerId, reference: false, keyOnly: true, uid, siteUid,
-    email: `API key${label.trim() ? ' · ' + label.trim() : ''} · …${key.slice(-4)}`,
-  } };
-}
-
 export function sameAccount(a, b) {
-  if (a?.metadata?.source !== SOURCE || b?.metadata?.source !== SOURCE ||
-      (a.metadata.keyOnly === true) !== (b.metadata.keyOnly === true)) return false;
-  const provider = m => m.providerId ?? LEGACY_PROVIDER;
-  if (provider(a.metadata) !== provider(b.metadata)) return false;
-  if (a.metadata.keyOnly === true) {
-    try { return keyAccountIdentity(a).uid === keyAccountIdentity(b).uid; } catch { return false; }
-  }
-  return !!a.uid && a.uid === b.uid;
+  return !!a?.uid && a.uid === b?.uid && a?.metadata?.source === SOURCE && b?.metadata?.source === SOURCE &&
+    a?.metadata?.providerId === b?.metadata?.providerId;
 }
 
 export function manualOnly(site) {
@@ -99,10 +64,8 @@ export function siteAssignments(sites, saved = {}) {
     if (byUid.has(uid)) throw new Error('duplicate site identity');
     byUid.set(uid, site);
   }
-  const legacyAll = Object.entries(saved).filter(([key]) => key === LEGACY_PROVIDER || key.startsWith(LEGACY_PROVIDER + '#'));
-  if (legacyAll.some(([, value]) => value?.metadata?.source !== SOURCE)) throw new Error('legacy provider binding conflict');
-  const keys = legacyAll.filter(([, value]) => value?.metadata?.keyOnly === true);
-  const legacy = legacyAll.filter(([, value]) => value?.metadata?.keyOnly !== true);
+  const legacy = Object.entries(saved).filter(([key]) => key === LEGACY_PROVIDER || key.startsWith(LEGACY_PROVIDER + '#'));
+  if (legacy.some(([, value]) => value?.metadata?.source !== SOURCE)) throw new Error('legacy provider binding conflict');
   if (legacy.length > 1) throw new Error('ambiguous legacy provider accounts');
   let aliasUid = null;
   if (legacy.length === 1) {
@@ -117,13 +80,6 @@ export function siteAssignments(sites, saved = {}) {
       throw new Error('legacy provider site is not uniquely configured');
     }
     aliasUid = metadataUid;
-  }
-  for (const [, value] of keys) {
-    const { siteUid } = keyAccountIdentity(value);
-    const site = byUid.get(siteUid);
-    if (!site || value.metadata.providerId !== LEGACY_PROVIDER || value.metadata.legacyId !== site.providerId ||
-        (aliasUid && aliasUid !== siteUid)) throw new Error('legacy inference site conflict');
-    aliasUid = siteUid;
   }
   const assigned = sites.map(site => ({ ...site, nativeProviderId: identity(site).uid === aliasUid ? LEGACY_PROVIDER : site.providerId }));
   if (new Set(assigned.map(siteProviderId)).size !== assigned.length) throw new Error('site provider ID conflict');
@@ -154,21 +110,6 @@ export function accountStore(paths, readJson, expectedProviderId) {
 
   async function resolve(auth) {
     const m = auth?.metadata;
-    if (m?.keyOnly === true) {
-      const { uid, siteUid } = keyAccountIdentity(auth);
-      const cfg = await config();
-      const saved = paths.auth ? await readJson(paths.auth, {}) : {};
-      const assigned = siteAssignments(cfg.accounts, saved).find(site => identity(site).uid === siteUid);
-      if (!assigned || siteProviderId(assigned) !== m.providerId ||
-          (expectedProviderId && m.providerId !== expectedProviderId) || m.legacyId !== assigned.providerId ||
-          !modelKey(auth.key, assigned.accessToken)) throw new Error('inference site binding changed');
-      const enabled = cfg.enabled !== false && !cfg.dryRun && assigned.enabled !== false;
-      // This key is explicitly supplied for inference, not proof of ownership
-      // of the management user. Never borrow that user's AT or check-in quota.
-      const site = { ...assigned, siteUrl: siteBase(m), userId: String(m.userId), accessToken: '' };
-      return { cfg, site, uid, enabled, key: auth.key, keyOnly: true, accountId: m.email,
-        routable: enabled && assigned.routeEnabled !== false, checkable: false };
-    }
     if (m?.source !== SOURCE || identity(m).uid !== auth.uid || typeof m.reference !== 'boolean') {
       throw new Error('invalid NewAPI account');
     }
@@ -185,7 +126,7 @@ export function accountStore(paths, readJson, expectedProviderId) {
       throw new Error('site binding changed');
     }
     const site = { ...assigned, siteUrl: siteBase(m), userId: String(m.userId),
-      name: legacy.name || identity(m).accountId, accessToken: m.reference ? legacy.accessToken : auth.access };
+      name: legacy.name || siteLabel(legacy), accessToken: m.reference ? legacy.accessToken : auth.access };
     validateConfig({ accounts: [site] });
     const key = m.reference ? null : modelKey(m.modelKey, site.accessToken);
     const enabled = cfg.enabled !== false && !cfg.dryRun && site.enabled !== false;
@@ -200,7 +141,7 @@ export function accountStore(paths, readJson, expectedProviderId) {
     const assigned = siteAssignments(cfg.accounts, saved).find(site => identity(site).uid === uid);
     if (!assigned || siteProviderId(assigned) !== providerId) return undefined;
     const matches = Object.entries(saved).filter(([key, value]) => {
-      if (!(key === providerId || key.startsWith(providerId + '#')) || value?.metadata?.source !== SOURCE || value.metadata.keyOnly === true) return false;
+      if (!(key === providerId || key.startsWith(providerId + '#')) || value?.metadata?.source !== SOURCE) return false;
       if (value.metadata.providerId !== providerId && !(providerId === LEGACY_PROVIDER && value.metadata.providerId == null)) return false;
       try { return value.uid === uid && identity(value.metadata).uid === uid; } catch { return false; }
     });

@@ -16,7 +16,9 @@
 
 ## 每账号用量与路由
 
-站点显示名保留站名和地址，不附加短身份哈希；Magpie 原生 provider 详情会把 HTTPS 网站地址显示为可点击链接。站点与插件使用同一内置 NewAPI 图标，插件显示名为 `NewAPI`。
+站点显示名仅使用配置中的站点名称，不再拼接地址或身份哈希；未命名时才回退到地址。登录状态沿用 Magpie 原生的“已登录／未登录”，HTTPS 地址保留在 provider 详情的网站链接中。站点与插件使用同一内置 NewAPI 图标，插件显示名为 `NewAPI`。
+
+所有界面调整只使用插件原生扩展契约，不修改或注入 Magpie 核心逻辑。插件列表中的“承载、工具、供应商”等元信息由 Magpie 根据真实注册内容生成，没有插件侧隐藏字段；本插件不会通过删除 provider、登录方式或管理工具来隐藏它们。精简名称不改变 provider ID、账号 UID、登录凭据、模型前缀或路由。
 
 每个站点 provider 的账号卡单独展示本站余额、累计用量、签到状态及奖励、临时额度/到期时间和模型目录。模型返回裸 ID，由 Magpie 使用该站点 provider 前缀（例如 `newapi/deepseek` 或 `caroline/deepseek`），不同 provider 之间的相同裸 ID 互不合并。
 
@@ -27,7 +29,7 @@
 ## 兼容、安全与回退
 
 - 保留插件 ID `newapi-checkin` 和 `<Magpie config>/newapi-checkin/` 数据目录、全部既有站点、签到历史、旧 provider 和路由组；插件注册不改写 `providers.json`。
-- 主供应商列表的登录账号余额展示由 Magpie GUI 自身负责；插件 usage hook 已返回逐账号余额。要在主行显示插件账号余额，运行的 Magpie GUI 需包含按 `account.user` 精确匹配主账号 quota 的 UI 修复，不能把多个 API key 的余额误加到账号上。
+- 保留逐账号用量卡的余额展示；不额外实现供应商主行余额，也不为此修改 Magpie GUI。
 - 旧自建 provider ID 与新插件 provider 冲突时由 Magpie 自身的订阅 ID 规则分离（常见显示为 `<site>-plugin`），旧 provider 不会被覆盖。只有聚合 `newapi` 登录身份唯一匹配时才保留原 provider ID 作为该站兼容别名。
 - 更新前核对登录身份、key 所属模型令牌与旧 provider 的站点 URL、user ID、入口、授权 key。任一证据不匹配时不开路由，要求重新登录验证。
 - 登录产生的凭据只由 Magpie 原生锁保存；旧管理凭据仍按原来的 `0600 accounts.json` 存储。插件状态和历史不保存任何密钥。

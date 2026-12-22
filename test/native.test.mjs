@@ -37,8 +37,9 @@ test('each configured site has its own provider id and no aggregate NewAPI place
   assert.equal(plugin.id, 'newapi-checkin');
   assert.equal(hooks.provider.id, id);
   assert.equal(hooks.auth.provider, id);
-  assert.equal(hooks.auth.single, false);
+  assert.equal(hooks.auth.single, true);
   assert.equal(config.provider[id].name, siteLabel(first));
+  assert.equal(config.provider[id].name, first.name);
   assert.equal(config.provider[id].website, 'https://s0.example');
   assert.equal(hooks.auth.icon, NEWAPI_ICON);
   assert.ok(NEWAPI_ICON.startsWith('data:image/svg+xml,'));

@@ -53,11 +53,11 @@ async function setup(t) {
   return { auth, calls, options, paths, login, directory, site, store: accountStore(paths, io.readJson) };
 }
 
-test('masked login methods use the same identity; only selected existing key and AT persist', async t => {
+test('password and AT login methods use the same site identity; only selected existing key and AT persist', async t => {
   const { auth, login, calls, directory, store, site } = await setup(t);
-  assert.equal(auth.methods.length, 3);
+  assert.equal(auth.methods.length, 2);
+  assert.deepEqual(auth.methods.map(method => method.label), ['站点账号密码登录', 'AT + 用户 ID 登录']);
   for (const m of auth.methods) assert.equal(m.prompts.filter(p => p.type === 'password').length, 1);
-  assert.equal(auth.methods[2].type, 'api');
   const a = await login(pwd);
   assert.equal(a.type, 'success');
   assert.equal(a.provider, siteProviderId(site));
