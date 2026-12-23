@@ -64,7 +64,7 @@ test('solver failure falls back to manual without a second POST', async () => {
   await withFetch(async (url, opts = {}) => {
     const u = new URL(url);
     const method = opts.method ?? 'GET';
-    calls.push(`${method} ${u.host}${u.pathname}`);
+    calls.push(`${method} ${u.host}${u.pathname}${u.search}`);
     if (u.host === 'site.example') {
       if (u.pathname === '/api/user/checkin' && method === 'GET') return json({ success: true, data: { stats: { checked_in_today: false } } });
       if (u.pathname === '/api/user/checkin' && method === 'POST') return json({ success: false, message: 'Turnstile token 为空' });
@@ -89,4 +89,86 @@ test('solver base URL accepts a docker service name over http and rejects a publ
   assert.doesNotThrow(() => api.validateConfig({ accounts: [account], solver: { ...solver, baseUrl: 'http://127.0.0.1:3000' } }));
   assert.throws(() => api.validateConfig({ accounts: [account], solver: { ...solver, baseUrl: 'http://example.com' } }));
   assert.doesNotThrow(() => api.validateConfig({ accounts: [account], solver: { ...solver, baseUrl: 'https://solver.example.com/' } }));
+});
+
+test('sync /solve lane returns a token without falling through', async () => {
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    calls.push(`${method} ${u.host}${u.pathname}${u.search}`);
+    if (u.host === 'site.example') {
+      if (u.pathname === '/api/user/checkin' && method === 'GET') return json({ success: true, data: { stats: { checked_in_today: false } } });
+      if (u.pathname === '/api/user/checkin' && method === 'POST' && !u.search) return json({ success: false, message: 'Turnstile token 为空' });
+      if (u.pathname === '/api/user/checkin' && method === 'POST' && u.searchParams.get('turnstile')) return json({ success: true, data: { quota_awarded: 7 } });
+      if (u.pathname === '/api/status') return json({ success: true, data: { turnstile_site_key: '0x4AAAAAA' } });
+    }
+    if (u.host === 'cf-solver:3000') {
+      if (u.pathname === '/solve') return json({ token: '1.sync' });
+      if (u.pathname === '/createTask') return json({ detail: 'Not Found' }, 404);
+    }
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(account, solver, '2026-12-23');
+    assert.equal(result.outcome, 'success');
+    assert.ok(calls.includes('POST site.example/api/user/checkin?turnstile=1.sync'));
+    assert.ok(!calls.some(c => c.includes('/turnstile')));
+  });
+});
+
+test('createTask + getTaskResult lane returns a token', async () => {
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    calls.push(`${method} ${u.host}${u.pathname}${u.search}`);
+    if (u.host === 'site.example') {
+      if (u.pathname === '/api/user/checkin' && method === 'GET') return json({ success: true, data: { stats: { checked_in_today: false } } });
+      if (u.pathname === '/api/user/checkin' && method === 'POST' && !u.search) return json({ success: false, message: 'Turnstile token 为空' });
+      if (u.pathname === '/api/user/checkin' && method === 'POST' && u.searchParams.get('turnstile')) return json({ success: true, data: { quota_awarded: 9 } });
+      if (u.pathname === '/api/status') return json({ success: true, data: { turnstile_site_key: '0x4AAAAAA' } });
+    }
+    if (u.host === 'cf-solver:3000') {
+      if (u.pathname === '/solve') return json({ detail: 'Not Found' }, 404);
+      if (u.pathname === '/createTask') return json({ errorId: 0, taskId: 'cap-1' });
+      if (u.pathname === '/getTaskResult') return json({ errorId: 0, status: 'ready', solution: { token: '1.async' } });
+      if (u.pathname === '/turnstile') return json({ detail: 'Not Found' }, 404);
+    }
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(account, solver, '2026-12-23');
+    assert.equal(result.outcome, 'success');
+    assert.equal(result.rewardQuota, 9);
+    assert.ok(calls.some(c => c === 'POST site.example/api/user/checkin?turnstile=1.async'));
+    assert.ok(!calls.includes('GET cf-solver:3000/turnstile'));
+  });
+});
+
+test('failed Turnstile retry keeps the real status classification', async () => {
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    if (u.host === 'site.example') {
+      if (u.pathname === '/api/user/checkin' && method === 'GET') return json({ success: true, data: { stats: { checked_in_today: false } } });
+      if (u.pathname === '/api/user/checkin' && method === 'POST' && !u.search) return json({ success: false, message: 'Turnstile token 为空' });
+      if (u.pathname === '/api/user/checkin' && method === 'POST' && u.searchParams.get('turnstile')) return json({ success: false, message: 'unauthorized' }, 401);
+      if (u.pathname === '/api/status') return json({ success: true, data: { turnstile_site_key: '0x4AAAAAA' } });
+    }
+    if (u.host === 'cf-solver:3000') {
+      if (u.pathname === '/turnstile') return json({ errorId: 0, taskId: 'task-1' });
+      if (u.pathname === '/result') return json({ errorId: 0, status: 'ready', solution: { token: '1.abc' } });
+      return json({ detail: 'Not Found' }, 404);
+    }
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(account, solver, '2026-12-23');
+    assert.equal(result.outcome, 'error');
+    assert.equal(result.code, 'login');
+  });
+});
+
+test('empty solver apiKey is accepted for unauthenticated self-hosted solvers', () => {
+  assert.doesNotThrow(() => api.validateConfig({ accounts: [account], solver: { enabled: true, baseUrl: 'http://cf-solver:3000', apiKey: '' } }));
+  assert.doesNotThrow(() => api.validateConfig({ accounts: [account], solver: { enabled: true, baseUrl: 'http://cf-solver:3000', apiKey: null } }));
+  assert.throws(() => api.validateConfig({ accounts: [account], solver: { enabled: true, baseUrl: 'http://cf-solver:3000', apiKey: 'bad key' } }));
 });

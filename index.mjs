@@ -177,70 +177,86 @@ function isTurnstileRequired(message) {
     (text.includes("turnstile") && (text.includes("token") || text.includes("校验") || text.includes("验证") || text.includes("verif")));
 }
 
-async function solveTurnstile(solver, pageUrl, sitekey) {
+async function solveTurnstile(solver, pageUrl, sitekey, signal) {
   if (!solver?.enabled || !solver.baseUrl) return null;
-  const baseUrl = endpointBase(solver.baseUrl, "solver URL", true);
+  let baseUrl;
+  try { baseUrl = endpointBase(solver.baseUrl, "solver URL", true); } catch { return null; }
   const apiKey = solver.apiKey ?? "";
   const timeoutMs = Math.min(180, Math.max(15, Number(solver.timeoutSeconds) || 60)) * 1000;
+  const deadline = Date.now() + timeoutMs;
+  const remaining = () => deadline - Date.now();
+  const pause = (ms) => sleep(Math.max(0, Math.min(ms, remaining())));
+  const outOfBudget = () => Boolean(signal?.aborted) || remaining() <= 0;
 
   // 1) 同步 /solve
-  try {
-    const { status, data } = await httpJson(`${baseUrl}/solve`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-API-Key": apiKey },
-      body: { url: pageUrl, sitekey, timeout: Math.ceil(timeoutMs / 1000) },
-      timeoutMs,
-    });
-    if (status === 200 && typeof data?.token === "string" && data.token) return data.token;
-  } catch { /* 降级 */ }
+  if (!outOfBudget()) {
+    try {
+      const { status, data } = await httpJson(`${baseUrl}/solve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-API-Key": apiKey },
+        body: { url: pageUrl, sitekey, timeout: Math.ceil(timeoutMs / 1000) },
+        timeoutMs: remaining() + 3000,
+        signal,
+      });
+      if (status === 200 && typeof data?.token === "string" && data.token) return data.token;
+    } catch { /* 降级 */ }
+  }
 
   // 2) createTask + getTaskResult
-  try {
-    const created = await httpJson(`${baseUrl}/createTask`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: { clientKey: apiKey, task: { type: "TurnstileTaskProxyless", websiteURL: pageUrl, websiteKey: sitekey } },
-      timeoutMs,
-    });
-    const taskId = created.data?.taskId;
-    if (created.status === 200 && taskId && !created.data?.errorId) {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        await sleep(1500);
-        const poll = await httpJson(`${baseUrl}/getTaskResult`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: { clientKey: apiKey, taskId },
-          timeoutMs: Math.max(5000, deadline - Date.now()),
-        }).catch(() => null);
-        if (poll?.data?.errorId) break;
-        if (poll?.data?.status === "ready" && poll.data.solution?.token) return poll.data.solution.token;
+  if (!outOfBudget()) {
+    try {
+      const created = await httpJson(`${baseUrl}/createTask`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: { clientKey: apiKey, task: { type: "TurnstileTaskProxyless", websiteURL: pageUrl, websiteKey: sitekey } },
+        timeoutMs: remaining(),
+        signal,
+      });
+      const taskId = created.data?.taskId;
+      if (created.status === 200 && taskId && !created.data?.errorId) {
+        while (!outOfBudget()) {
+          await pause(1500);
+          if (outOfBudget()) break;
+          const poll = await httpJson(`${baseUrl}/getTaskResult`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: { clientKey: apiKey, taskId },
+            timeoutMs: Math.max(1000, remaining()),
+            signal,
+          }).catch(() => null);
+          if (poll?.data?.errorId) break;
+          if (poll?.data?.status === "ready" && poll.data.solution?.token) return poll.data.solution.token;
+        }
       }
-    }
-  } catch { /* 降级 */ }
+    } catch { /* 降级 */ }
+  }
 
   // 3) GET /turnstile → /result
-  try {
-    const q = new URLSearchParams({ url: pageUrl, sitekey, timeout: String(Math.ceil(timeoutMs / 1000)) });
-    const created = await httpJson(`${baseUrl}/turnstile?${q}`, {
-      headers: { "X-API-Key": apiKey },
-      timeoutMs,
-    });
-    const taskId = created.data?.taskId;
-    if (created.status >= 200 && created.status < 300 && taskId && !created.data?.errorId) {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        await sleep(1000);
-        const poll = await httpJson(`${baseUrl}/result?id=${encodeURIComponent(taskId)}`, {
-          headers: { "X-API-Key": apiKey },
-          timeoutMs: Math.max(5000, deadline - Date.now()),
-        }).catch(() => null);
-        if (poll?.data?.errorId) break;
-        const solution = poll?.data?.solution ?? poll?.data;
-        if (poll?.status >= 200 && poll.status < 300 && solution?.token) return solution.token;
+  if (!outOfBudget()) {
+    try {
+      const q = new URLSearchParams({ url: pageUrl, sitekey, timeout: String(Math.ceil(timeoutMs / 1000)) });
+      const created = await httpJson(`${baseUrl}/turnstile?${q}`, {
+        headers: { "X-API-Key": apiKey },
+        timeoutMs: remaining(),
+        signal,
+      });
+      const taskId = created.data?.taskId;
+      if (created.status >= 200 && created.status < 300 && taskId && !created.data?.errorId) {
+        while (!outOfBudget()) {
+          await pause(1000);
+          if (outOfBudget()) break;
+          const poll = await httpJson(`${baseUrl}/result?id=${encodeURIComponent(taskId)}`, {
+            headers: { "X-API-Key": apiKey },
+            timeoutMs: Math.max(1000, remaining()),
+            signal,
+          }).catch(() => null);
+          if (poll?.data?.errorId) break;
+          const solution = poll?.data?.solution ?? poll?.data;
+          if (poll?.status >= 200 && poll.status < 300 && solution?.token) return solution.token;
+        }
       }
-    }
-  } catch { /* 全部失败 */ }
+    } catch { /* 全部失败 */ }
+  }
   return null;
 }
 
@@ -355,7 +371,7 @@ async function checkin(account, solver, today, opts = {}) {
   if (isTurnstileRequired(message) && solver?.enabled && solver.baseUrl) {
     const sitekey = await sitekeyOf(account, opts.signal);
     if (!sitekey) return outcomeOf("captcha", "verify", "站点要求 Turnstile，但取不到 sitekey");
-    const token = await solveTurnstile(solver, `${siteBase(account)}/`, sitekey);
+    const token = await solveTurnstile(solver, `${siteBase(account)}/`, sitekey, opts.signal);
     if (!token) return outcomeOf("captcha", "verify", "Turnstile 求解失败，请到站点手动完成验证");
     let retry;
     try {
@@ -372,7 +388,10 @@ async function checkin(account, solver, today, opts = {}) {
     if (retry.status >= 200 && retry.status < 300 && /已签|already|重复/i.test(retryMessage)) {
       return outcomeOf("already", "already", "今日已签到");
     }
-    return outcomeOf("captcha", "verify", "Turnstile 求解后仍未通过，请到站点手动完成验证");
+    if (isTurnstileRequired(retryMessage)) {
+      return outcomeOf("captcha", "verify", "Turnstile 求解后仍未通过，请到站点手动完成验证");
+    }
+    return classifyFailure(retry.status, retryMessage, retry.data, retry.text);
   }
 
   return classifyFailure(res.status, message, res.data, res.text);

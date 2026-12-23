@@ -43,7 +43,8 @@ export function validateConfig(cfg) {
     if (cfg.schedule.timeZone !== undefined) validTimeZone(cfg.schedule.timeZone, 'schedule time zone');
   }
   if (cfg.solver?.baseUrl) endpointBase(cfg.solver.baseUrl, 'solver URL', true);
-  if (cfg.solver?.apiKey !== undefined && (typeof cfg.solver.apiKey !== 'string' || !TOKEN_RE.test(cfg.solver.apiKey))) throw new Error('invalid solver key');
+  if (cfg.solver?.apiKey !== undefined && cfg.solver.apiKey !== null && cfg.solver.apiKey !== ''
+    && (typeof cfg.solver.apiKey !== 'string' || !TOKEN_RE.test(cfg.solver.apiKey))) throw new Error('invalid solver key');
   const seen = new Set();
   for (const account of accounts) {
     if (!account || typeof account !== 'object' || Array.isArray(account)) throw new Error('invalid account');
