@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { accountDay, assertProviderId, noticeKey, siteBase, validateConfig } from './core.mjs';
-import { LEGACY_PROVIDER, manualOnly } from './accounts.mjs';
-import { ownedEnabledTokens } from './login.mjs';
+import { manualOnly } from './accounts.mjs';
+import { ownedEnabledTokens, validAT } from './login.mjs';
 
 const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
 const SITE_FIELDS = new Set(['providerId', 'siteUrl', 'userId', ...EDITABLE]);
@@ -10,6 +10,44 @@ const has = (o, key) => Object.hasOwn(o ?? {}, key);
 const cleanKey = key => typeof key === 'string' && /^[A-Za-z0-9_-]{8,512}$/.test(key) && !/^nap_/i.test(key) && !key.includes('*') ? (key.startsWith('sk-') ? key : `sk-${key}`) : null;
 const normalizedSiteKey = value => cleanKey(value) || (typeof value === 'string' && /^nap_[^\s]{1,4096}$/i.test(value) ? value : null);
 const magpieId = value => /^[a-z0-9][a-z0-9-]{0,127}$/.test(String(value ?? ''));
+const OWN_PLUGIN_SPEC = /^github:wyf9661\/magpie-newapi-checkin(?:#[A-Za-z0-9._/-]+)?$/i;
+export const ownPluginSpec = spec => OWN_PLUGIN_SPEC.test(String(spec ?? ''));
+export const idsIn = (doc, field) => {
+  const value = doc?.[field];
+  if (Array.isArray(value)) return value.map(item => typeof item === 'string' ? item : item?.id).filter(id => typeof id === 'string');
+  return value && typeof value === 'object' ? Object.keys(value) : [];
+};
+
+export const pluginItems = doc => {
+  if (Array.isArray(doc)) return doc.map(value => value && typeof value === 'object' && !Array.isArray(value)
+    ? { ...value, _registryIds: [value.id].filter(id => typeof id === 'string') } : value);
+  if (!doc || typeof doc !== 'object') return [];
+  return Object.entries(doc).map(([key, value]) => {
+    const ids = [key, value && typeof value === 'object' && !Array.isArray(value) ? value.id : undefined]
+      .filter(id => typeof id === 'string');
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? { ...value, id: value.id ?? key, _registryIds: [...new Set(ids)] }
+      : { id: key, _registryIds: [key] };
+  });
+};
+
+export const pluginItemIds = item => [...new Set([
+  ...(Array.isArray(item?._registryIds) ? item._registryIds : []),
+  typeof item?.id === 'string' ? item.id : undefined,
+].filter(id => typeof id === 'string'))];
+
+function validateAddInput(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !SITE_FIELDS.has(k))) throw new Error('unsupported site fields');
+  const providerId = assertProviderId(input.providerId);
+  if (!magpieId(providerId) || providerId === 'newapi-add') throw new Error('provider id is reserved or invalid');
+  if (typeof input.name !== 'undefined' && (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 120 || /[\x00-\x1f\x7f]/.test(input.name))) throw new Error('invalid site name');
+  if (typeof input.siteUrl !== 'string') throw new Error('invalid site URL');
+  const siteUrl = siteBase(input);
+  if (!validAT(input.accessToken)) throw new Error('accessToken must be a management AT, not a model key');
+  if (!/^[1-9][0-9]{0,19}$/.test(String(input.userId ?? ''))) throw new Error('invalid user id');
+  if (input.tokenId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(String(input.tokenId))) throw new Error('invalid token id');
+  return { ...input, providerId, siteUrl, userId: String(input.userId) };
+}
 
 const ROUTES = ['chat', 'responses', 'anthropic', 'gemini', 'decide', 'mediaURL', 'modelsURL'];
 
@@ -101,17 +139,23 @@ export function createHub(io) {
     });
   }
   async function add(input, expectedRevision) {
-    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !SITE_FIELDS.has(k))) throw new Error('unsupported site fields');
-    if (!magpieId(input.providerId)) throw new Error('provider id must use lowercase letters, digits and hyphens for a native Magpie provider');
-    if (input.providerId === LEGACY_PROVIDER && paths.auth) {
-      const saved = await readJson(paths.auth, {});
-      if (Object.keys(saved).some(key => key === LEGACY_PROVIDER || key.startsWith(LEGACY_PROVIDER + '#'))) {
-        throw new Error('provider id is reserved by an existing legacy site binding');
-      }
-    }
+    // Capture only primitive fields before waiting for the shared lock. The
+    // locked callback validates and uses this snapshot, never a caller-owned
+    // mutable object.
+    const snapshot = input && typeof input === 'object' && !Array.isArray(input) ? { ...input } : input;
     return mutate(async cfg => {
-      if (cfg.accounts.some(a => a.providerId === input.providerId)) throw new Error('duplicate provider id');
-      cfg.accounts.push({ enabled: true, checkinEnabled: true, noticeEnabled: true, nativeProvider: true, ...input });
+      const site = validateAddInput({ ...snapshot });
+      const existing = await readJson(paths.providers, null);
+      if (io.findProvider(existing, site.providerId)) throw new Error('provider id conflicts with existing provider');
+      const groupIds = new Set(idsIn(existing, 'groups'));
+      if (groupIds.has(site.providerId)) throw new Error('provider id conflicts with route group');
+      const pluginDoc = await readJson(join(paths.base, '..', 'plugin-providers.json'), []);
+      if (pluginItems(pluginDoc).some(item => pluginItemIds(item).includes(site.providerId) && !ownPluginSpec(item?.spec))) throw new Error('provider id conflicts with another plugin');
+      const saved = paths.auth ? await readJson(paths.auth, {}) : {};
+      if (Object.keys(saved).some(key => key === site.providerId || key.startsWith(site.providerId + '#'))) throw new Error('provider id conflicts with an existing login');
+      if (cfg.accounts.some(a => a.providerId === site.providerId)) throw new Error('duplicate provider id');
+      if (cfg.accounts.some(a => siteBase(a) === site.siteUrl && String(a.userId) === site.userId)) throw new Error('duplicate site identity');
+      cfg.accounts.push({ enabled: true, checkinEnabled: true, noticeEnabled: true, ...site, nativeProvider: true });
     }, expectedRevision);
   }
   async function update(id, patch, expectedRevision) {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createHub } from '../hub.mjs';
+import { createHub, ownPluginSpec, pluginItemIds, pluginItems } from '../hub.mjs';
 import { __test as api } from '../index.mjs';
 
 const sample = { providerId: 'sample', name: 'Sample', siteUrl: 'https://site.example', userId: '419', accessToken: 'fixture-management-token', routeEnabled: true };
@@ -19,6 +19,14 @@ async function fixture(t, extra = {}) {
 function boundProvider(key = 'fixture-inference-key') {
   return { id: 'sample', name: 'Sample', chat: 'https://site.example/v1', responses: 'https://site.example/v1', balanceURL: 'https://site.example/api/usage/token', headers: { 'New-Api-User': '419' }, key };
 }
+
+test('plugin ownership matching is exact', () => {
+  assert.equal(ownPluginSpec('github:wyf9661/magpie-newapi-checkin'), true);
+  assert.equal(ownPluginSpec('github:wyf9661/magpie-newapi-checkin#feature/refactor'), true);
+  assert.equal(ownPluginSpec('github:other/magpie-newapi-checkin#abc'), false);
+  const normalized = pluginItems({ registryKey: { id: 'value-id', spec: 'github:someone/external' } });
+  assert.deepEqual(pluginItemIds(normalized[0]).sort(), ['registryKey', 'value-id']);
+});
 
 test('site CRUD is locked, revision checked and never returns secrets', async t => {
   const { hub } = await fixture(t);
@@ -44,6 +52,34 @@ test('first add works with empty config; duplicate ids and bad json fail closed'
   await writeFile(paths.accounts, '{bad');
   await assert.rejects(() => hub.add({ ...sample, providerId: 'second' }));
   assert.equal(await readFile(paths.accounts, 'utf8'), '{bad');
+});
+
+test('add rejects object-shaped route groups and unrelated plugin specs', async t => {
+  const { paths, hub } = await fixture(t, { accounts: [] });
+  await api.writeJsonAtomic(paths.providers, { providers: {}, groups: { taken: { members: [] } } });
+  await api.writeJsonAtomic(join(paths.base, '..', 'plugin-providers.json'), {
+    ownAdd: { id: 'newapi-add', spec: 'github:wyf9661/magpie-newapi-checkin#abc' },
+    'registry-plugin-taken': { id: 'plugin-taken', spec: 'github:someone/magpie-newapi-checkin-fork#abc' },
+    'registry-exact-taken': { id: 'exact-taken', spec: 'github:someone/other-plugin#abc' },
+  });
+  await assert.rejects(() => hub.add({ ...sample, providerId: 'taken' }), /route group/);
+  await assert.rejects(() => hub.add({ ...sample, providerId: 'registry-plugin-taken' }), /another plugin/);
+  await assert.rejects(() => hub.add({ ...sample, providerId: 'plugin-taken' }), /another plugin/);
+  await assert.rejects(() => hub.add({ ...sample, providerId: 'exact-taken' }), /another plugin/);
+});
+
+test('add uses an immutable snapshot while waiting for the configuration lease', async t => {
+  const { paths } = await fixture(t, { accounts: [] });
+  let release;
+  const acquireLease = async () => { await new Promise(resolve => { release = resolve; }); return { close: async () => {} }; };
+  const releaseLease = async lease => lease.close();
+  const hub = createHub({ ...api, paths, acquireLease, releaseLease });
+  const input = { ...sample, providerId: 'snapshot-site' };
+  const pending = hub.add(input);
+  input.accessToken = 'sk-model-key-mutation';
+  release();
+  await assert.doesNotReject(pending);
+  assert.equal((await api.readJson(paths.accounts)).accounts[0].accessToken, sample.accessToken);
 });
 
 test('provider plan never treats a management token as a model API key', async t => {

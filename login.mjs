@@ -8,7 +8,7 @@ const fail = message => { throw new LoginError(message); };
 const text = v => typeof v === 'string' ? v.trim() : '';
 const tokenIdOK = v => /^[A-Za-z0-9_-]{1,128}$/.test(v);
 const validId = id => (typeof id === 'string' || Number.isSafeInteger(id)) && /^[1-9][0-9]{0,19}$/.test(id);
-const validAT = v => typeof v === 'string' && /^[\x21-\x7e]{1,4096}$/.test(v) && !/^sk-/i.test(v);
+export const validAT = v => typeof v === 'string' && /^[\x21-\x7e]{1,4096}$/.test(v) && !/^sk-/i.test(v);
 const ok = r => r.status >= 200 && r.status < 300 && r.data?.success === true;
 const tokenPrompt = { type: 'text', key: 'tokenId', message: '已有模型令牌 ID（重新登录可沿用本站已验证的令牌）',
   validate: v => !text(v) || tokenIdOK(text(v)) ? undefined : '令牌 ID 格式不正确' };
