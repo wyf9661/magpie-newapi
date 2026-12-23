@@ -22,11 +22,13 @@ export function siteBase(account) {
   return url.toString().replace(/\/$/, '');
 }
 
-export function endpointBase(value, label, allowHttpLoopback = false) {
+export function endpointBase(value, label, allowHttpLocal = false) {
   let url;
   try { url = new URL(String(value)); } catch { throw new Error(`invalid ${label}`); }
   const loopback = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(url.hostname);
-  if ((url.protocol !== 'https:' && !(allowHttpLoopback && url.protocol === 'http:' && loopback))
+  // Single-label hostnames only resolve on the local network / Docker DNS.
+  const localService = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(url.hostname);
+  if ((url.protocol !== 'https:' && !(allowHttpLocal && url.protocol === 'http:' && (loopback || localService)))
     || url.username || url.password || url.search || url.hash) throw new Error(`invalid ${label}`);
   return url.toString().replace(/\/+$/, '');
 }

@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { accountDay, assertProviderId, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
+import { accountDay, assertProviderId, endpointBase, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
 import { assertBinding, createHub } from "./hub.mjs";
 
 import { SOURCE, accountStore, sameAccount, manualOnly, siteProviderId, identity, siteAssignments } from "./accounts.mjs";
@@ -162,6 +162,99 @@ async function fetchBalance(account, signal) {
 }
 
 // ---------------------------------------------------------------------------
+// 可选 Turnstile 求解：签到返回 Turnstile token 为空时调用配置的求解器，拿到
+// token 后在同一次签到里带 ?turnstile= 重试。未配置/未启用时保持转人工。
+// 依次尝试三种接口形状：
+//   1) 同步 POST {baseUrl}/solve {url, sitekey, timeout}，X-API-Key 鉴权
+//   2) 异步 POST /createTask + /getTaskResult（CapSolver 格式）
+//   3) GET {baseUrl}/turnstile?url=&sitekey=&timeout= → GET /result?id= 轮询
+// ---------------------------------------------------------------------------
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function isTurnstileRequired(message) {
+  const text = String(message ?? "").toLowerCase();
+  return text.includes("turnstile token 为空") ||
+    (text.includes("turnstile") && (text.includes("token") || text.includes("校验") || text.includes("验证") || text.includes("verif")));
+}
+
+async function solveTurnstile(solver, pageUrl, sitekey) {
+  if (!solver?.enabled || !solver.baseUrl) return null;
+  const baseUrl = endpointBase(solver.baseUrl, "solver URL", true);
+  const apiKey = solver.apiKey ?? "";
+  const timeoutMs = Math.min(180, Math.max(15, Number(solver.timeoutSeconds) || 60)) * 1000;
+
+  // 1) 同步 /solve
+  try {
+    const { status, data } = await httpJson(`${baseUrl}/solve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": apiKey },
+      body: { url: pageUrl, sitekey, timeout: Math.ceil(timeoutMs / 1000) },
+      timeoutMs,
+    });
+    if (status === 200 && typeof data?.token === "string" && data.token) return data.token;
+  } catch { /* 降级 */ }
+
+  // 2) createTask + getTaskResult
+  try {
+    const created = await httpJson(`${baseUrl}/createTask`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: { clientKey: apiKey, task: { type: "TurnstileTaskProxyless", websiteURL: pageUrl, websiteKey: sitekey } },
+      timeoutMs,
+    });
+    const taskId = created.data?.taskId;
+    if (created.status === 200 && taskId && !created.data?.errorId) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await sleep(1500);
+        const poll = await httpJson(`${baseUrl}/getTaskResult`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: { clientKey: apiKey, taskId },
+          timeoutMs: Math.max(5000, deadline - Date.now()),
+        }).catch(() => null);
+        if (poll?.data?.errorId) break;
+        if (poll?.data?.status === "ready" && poll.data.solution?.token) return poll.data.solution.token;
+      }
+    }
+  } catch { /* 降级 */ }
+
+  // 3) GET /turnstile → /result
+  try {
+    const q = new URLSearchParams({ url: pageUrl, sitekey, timeout: String(Math.ceil(timeoutMs / 1000)) });
+    const created = await httpJson(`${baseUrl}/turnstile?${q}`, {
+      headers: { "X-API-Key": apiKey },
+      timeoutMs,
+    });
+    const taskId = created.data?.taskId;
+    if (created.status >= 200 && created.status < 300 && taskId && !created.data?.errorId) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await sleep(1000);
+        const poll = await httpJson(`${baseUrl}/result?id=${encodeURIComponent(taskId)}`, {
+          headers: { "X-API-Key": apiKey },
+          timeoutMs: Math.max(5000, deadline - Date.now()),
+        }).catch(() => null);
+        if (poll?.data?.errorId) break;
+        const solution = poll?.data?.solution ?? poll?.data;
+        if (poll?.status >= 200 && poll.status < 300 && solution?.token) return solution.token;
+      }
+    }
+  } catch { /* 全部失败 */ }
+  return null;
+}
+
+async function sitekeyOf(account, signal) {
+  try {
+    const { data } = await siteJson(account, "/api/status", { signal });
+    const payload = data?.data ?? data;
+    return payload?.turnstile_site_key || payload?.turnstileSiteKey || payload?.turnstile_siteKey || null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 只处理标准签到；需要人机验证时交给用户，不执行远端脚本或重试验证。
 // ---------------------------------------------------------------------------
 function rewardOf(data) {
@@ -235,7 +328,7 @@ function statusResult(statusData, today) {
   return outcomeOf('pending', 'not-signed', '今日未签到');
 }
 
-async function checkin(account, _unused, today, opts = {}) {
+async function checkin(account, solver, today, opts = {}) {
   if (opts.enabled === false || opts.dryRun || account.enabled === false || manualOnly(account)) {
     return outcomeOf('error', opts.dryRun ? 'dry-run' : 'disabled', '签到已关闭');
   }
@@ -257,6 +350,29 @@ async function checkin(account, _unused, today, opts = {}) {
   const message = String(res.data?.message ?? "");
   if (res.status >= 200 && res.status < 300 && /已签|already|重复/i.test(message)) {
     return outcomeOf("already", "already", "今日已签到");
+  }
+
+  if (isTurnstileRequired(message) && solver?.enabled && solver.baseUrl) {
+    const sitekey = await sitekeyOf(account, opts.signal);
+    if (!sitekey) return outcomeOf("captcha", "verify", "站点要求 Turnstile，但取不到 sitekey");
+    const token = await solveTurnstile(solver, `${siteBase(account)}/`, sitekey);
+    if (!token) return outcomeOf("captcha", "verify", "Turnstile 求解失败，请到站点手动完成验证");
+    let retry;
+    try {
+      retry = await siteJson(account, `/api/user/checkin?turnstile=${encodeURIComponent(token)}`, {
+        method: "POST", headers: authHeaders(account), body: {}, signal: opts.signal,
+      });
+    } catch {
+      return outcomeOf('error', 'network', 'Turnstile 重试请求未完成，请先检查站点记录');
+    }
+    if (retry.status >= 200 && retry.status < 300 && retry.data?.success === true) {
+      return outcomeOf("success", "success", "签到成功（Turnstile 求解后）", rewardOf(retry.data));
+    }
+    const retryMessage = String(retry.data?.message ?? "");
+    if (retry.status >= 200 && retry.status < 300 && /已签|already|重复/i.test(retryMessage)) {
+      return outcomeOf("already", "already", "今日已签到");
+    }
+    return outcomeOf("captcha", "verify", "Turnstile 求解后仍未通过，请到站点手动完成验证");
   }
 
   return classifyFailure(res.status, message, res.data, res.text);
@@ -726,7 +842,7 @@ async function manualCheckin(paths, providerId, native) {
       const balance = await fetchBalance(account);
       if (String(balance.id) !== String(account.userId)) return outcomeOf('error', 'login', '账号身份不符');
     }
-    const outcome = await checkin(account, null, today);
+    const outcome = await checkin(account, cfg.solver, today);
     const at = new Date().toISOString();
     if (native) bumpAttempts(state, providerId, today);
     const entry = { ...state.accounts[providerId], name: account.name, providerId };
