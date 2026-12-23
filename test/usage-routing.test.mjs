@@ -204,6 +204,19 @@ test('legacy reference: unique key in memory, no key copied from provider or exp
   assert.deepEqual(await list(ref), {}); await assert.rejects(dispatch(siteLoader, 'common'));
 });
 
+test('reference login ignores a picks-only record kept under the same provider id', async t => {
+  const a = site('a');
+  const { refs, list, loader, paths } = await setup(t, [a]);
+  const [ref] = await refs();
+  // magpie keeps model picks for a signed-in plugin account in providers.json
+  // with no route field (ownOf's picks map): it is not an old custom provider.
+  await io.writeJsonAtomic(paths.providers, { providers: [{ id: 'a', name: '', key: '', models: ['only-a'], pickedFrom: ['only-a'] }] });
+  assert.deepEqual(Object.keys(await list(ref, true)), ['common', 'only-a']);
+  const siteLoader = await loader(ref);
+  await dispatch(siteLoader, 'only-a');
+  assert.deepEqual(await io.readJson(paths.providers), { providers: [{ id: 'a', name: '', key: '', models: ['only-a'], pickedFrom: ['only-a'] }] });
+});
+
 test('temporary balance enforces threshold and expiry during listing and after loader is cached', async t => {
   const a = { ...site('a'), tempQuota: true, tempQuotaMinUsd: 0.5 };
   const { list, loader, mocks, calls, save } = await setup(t, [a]);

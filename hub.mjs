@@ -11,11 +11,18 @@ const cleanKey = key => typeof key === 'string' && /^[A-Za-z0-9_-]{8,512}$/.test
 const normalizedSiteKey = value => cleanKey(value) || (typeof value === 'string' && /^nap_[^\s]{1,4096}$/i.test(value) ? value : null);
 const magpieId = value => /^[a-z0-9][a-z0-9-]{0,127}$/.test(String(value ?? ''));
 
+const ROUTES = ['chat', 'responses', 'anthropic', 'gemini', 'decide', 'mediaURL', 'modelsURL'];
+
+// A record with no route field is only the user's model picks for a signed-in
+// plugin account (magpie's ownOf puts it in its picks map), not an old custom
+// provider: it has nothing to bind to and no key to borrow.
+export const hasRoute = provider => !!provider && ROUTES.some(key => provider[key]);
+
 export function assertBinding(provider, account) {
   const root = siteBase(account);
   const api = `${root}/v1`;
   if (provider.account || provider.preset || provider.plugin) throw new Error('provider binding conflict');
-  const routes = ['chat', 'responses', 'anthropic', 'gemini', 'decide', 'mediaURL', 'modelsURL'];
+  const routes = ROUTES;
   let routeSeen = false;
   for (const key of routes) {
     if (!provider[key]) continue;

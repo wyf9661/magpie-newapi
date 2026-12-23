@@ -1,5 +1,5 @@
 import { modelKey } from './accounts.mjs';
-import { assertBinding } from './hub.mjs';
+import { assertBinding, hasRoute } from './hub.mjs';
 import { syncExisting } from './login.mjs';
 
 // A legacy login is a reference, not permission to borrow a custom provider's
@@ -12,7 +12,8 @@ export function createBindings(store, io) {
     a.site.apiKey === b.site.apiKey && a.site.proxy === b.site.proxy;
 
   async function lookup(site, signal) {
-    const provider = await io.oldProvider(site.providerId);
+    const found = await io.oldProvider(site.providerId);
+    const provider = hasRoute(found) ? found : null;
     if (provider) assertBinding(provider, site);
     const selected = await syncExisting(io, site, { signal });
     // A conflict requires an explicit login. Never replace the old provider.
