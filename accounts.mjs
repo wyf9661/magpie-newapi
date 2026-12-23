@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { assertProviderId, siteBase, validateConfig } from './core.mjs';
-import { siteLabel } from './presentation.mjs';
+import { accountLabel, siteLabel } from './presentation.mjs';
 
 export const LEGACY_PROVIDER = 'newapi';
 export const SOURCE = 'newapi-checkin';
@@ -87,7 +87,8 @@ export function siteAssignments(sites, saved = {}) {
 }
 
 export function signInRecord(site, { key, tokenId, legacyId, reference = false } = {}) {
-  const { uid, accountId } = identity(site);
+  const { uid } = identity(site);
+  const accountId = accountLabel(site);
   const provider = siteProviderId(site);
   const metadata = { source: SOURCE, providerId: provider, siteUrl: siteBase(site), userId: String(site.userId), reference };
   if (legacyId) metadata.legacyId = assertProviderId(legacyId);
@@ -97,7 +98,7 @@ export function signInRecord(site, { key, tokenId, legacyId, reference = false }
     if (!metadata.modelKey) throw new Error('invalid inference key');
   }
   if (!reference && !site.accessToken) throw new Error('missing management credential');
-  return { type: 'success', provider, accountId, uid, refresh: '', expires: 0,
+  return { type: 'success', provider, accountId: accountLabel(site), uid, refresh: '', expires: 0,
     access: reference ? `local:${uid}` : site.accessToken, metadata };
 }
 

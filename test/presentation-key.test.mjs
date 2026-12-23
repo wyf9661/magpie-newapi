@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { accountStore, identity, sameAccount, signInRecord } from '../accounts.mjs';
-import { siteLabel } from '../presentation.mjs';
+import { accountLabel, siteLabel } from '../presentation.mjs';
 import plugin, { __test as io } from '../index.mjs';
 
 const MANAGEMENT_AT = 'nap_fixture_management_at';
@@ -13,12 +13,15 @@ const site = { providerId: 'caroline', siteUrl: 'https://api.example/v1/',
   userId: '42', name: 'Community site', accessToken: MANAGEMENT_AT };
 
 test('site labels use configured names and address fallback without identity hashes', () => {
-  assert.equal(siteLabel(site), 'Community site');
-  assert.equal(siteLabel({ ...site, name: '  Community site  ' }), 'Community site');
+  assert.equal(siteLabel(site), 'Community site · api.example');
+  assert.equal(siteLabel({ ...site, name: '  Community site  ' }), 'Community site · api.example');
   assert.equal(siteLabel({ ...site, name: '' }), 'api.example');
   assert.equal(siteLabel({ ...site, name: ' ', siteUrl: 'https://api.example:8443/team/v1/' }), 'api.example:8443/team');
+  assert.equal(accountLabel({ ...site, username: 'alice' }), 'alice · api.example');
+  assert.equal(accountLabel({ ...site, email: 'alice@example.com' }), 'alice@example.com · api.example');
+  assert.equal(accountLabel(site), '42 · api.example');
   assert.ok(!siteLabel(site).includes(identity(site).uid.slice(0, 6)));
-  assert.ok(!siteLabel(site).includes('api.example'));
+  assert.ok(siteLabel(site).includes('api.example'));
 });
 
 test('same site identity matches only the same provider and UID', () => {

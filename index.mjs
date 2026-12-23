@@ -10,18 +10,20 @@ import { execFile } from "node:child_process";
 import { accountDay, assertProviderId, endpointBase, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
 import { assertBinding, createHub } from "./hub.mjs";
 
-import { SOURCE, accountStore, sameAccount, manualOnly, siteProviderId, identity, siteAssignments } from "./accounts.mjs";
-import { loginMethods, ownedEnabledTokens } from "./login.mjs";
+import { SOURCE, accountStore, sameAccount, manualOnly, siteProviderId, identity, siteAssignments, signInRecord } from "./accounts.mjs";
+import { loginMethods, ownedEnabledTokens, syncExisting } from './login.mjs';
 import { createBindings } from './bindings.mjs';
 import { createRouting } from './routing.mjs';
 import { createUsage } from './usage.mjs';
-import { NEWAPI_ICON, siteLabel } from './presentation.mjs';
+import { NEWAPI_ICON, accountLabel, siteLabel } from './presentation.mjs';
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const HTTP_TIMEOUT_MS = 30000;
 const MAGPIE_BIN = process.env.MAGPIE_BIN || "/opt/magpie/bin/magpie";
 const MAX_CHECKIN_ATTEMPTS = 3;
+const ADD_SITE_ID = 'newapi-add';
 
 const log = (...a) => console.log("[newapi-checkin]", ...a);
+class LoginError extends Error {}
 
 // ---------------------------------------------------------------------------
 // 配置 / 状态文件
@@ -1281,6 +1283,18 @@ function idsIn(doc, field) {
   return value && typeof value === 'object' ? Object.keys(value) : [];
 }
 
+async function addSiteConflict(paths, providerId) {
+  const existing = await readJson(paths.providers, null);
+  if (findProvider(existing, providerId)) return '站点 ID 已被现有供应商占用。';
+  if (new Set(idsIn(existing, 'groups')).has(providerId)) return '站点 ID 与现有路由组冲突。';
+  const pluginDoc = await readJson(join(dirname(paths.base), 'plugin-providers.json'), []);
+  const ownsSpec = spec => spec === SOURCE || /magpie-newapi-checkin/i.test(String(spec ?? ''));
+  if (Array.isArray(pluginDoc) && pluginDoc.some(p => !ownsSpec(p?.spec) && p?.id === providerId)) {
+    return '站点 ID 与其它插件供应商冲突。';
+  }
+  return '';
+}
+
 async function siteAtSlot(paths, slot) {
   let pending = siteSlots.get(paths.base);
   if (!pending) {
@@ -1295,10 +1309,12 @@ async function siteAtSlot(paths, slot) {
       const pluginDoc = await readJson(join(dirname(paths.base), 'plugin-providers.json'), []);
       const ownsSpec = spec => spec === SOURCE || /magpie-newapi-checkin/i.test(String(spec ?? ''));
       const pluginConflicts = new Set((Array.isArray(pluginDoc) ? pluginDoc : []).filter(p => !ownsSpec(p?.spec)).map(p => p?.id));
-      return sites.map(site => {
+      const slots = sites.map(site => {
         const id = siteProviderId(site);
         return !groupIds.has(id) && !pluginConflicts.has(id) ? site : null;
       });
+      if (slots.length < 100) slots.push({ providerId: ADD_SITE_ID, isAddSite: true });
+      return slots;
     })();
     siteSlots.set(paths.base, pending);
     pending.catch(() => { if (siteSlots.get(paths.base) === pending) siteSlots.delete(paths.base); });
@@ -1316,6 +1332,59 @@ async function server(input, options = {}, slot = 0) {
   let site;
   try { site = await siteAtSlot(paths, slot); } catch { return {}; }
   if (!site) return {};
+  if (site.isAddSite) {
+    const addPrompts = [
+      { type: 'text', key: 'providerId', message: '站点 ID（小写字母、数字和短横线）', validate: v => /^[a-z][a-z0-9-]{0,63}$/.test(String(v ?? '').trim()) ? undefined : '请输入有效的站点 ID' },
+      { type: 'text', key: 'name', message: '站点名称', validate: v => String(v ?? '').trim() ? undefined : '请输入站点名称' },
+      { type: 'text', key: 'siteUrl', message: 'NewAPI 站点地址（例如 https://api.example.com）', validate: v => { try { siteBase({ siteUrl: String(v ?? '').trim() }); return undefined; } catch { return '请输入有效的 HTTPS 站点地址'; } } },
+      { type: 'password', key: 'accessToken', message: '系统访问令牌 AT', validate: v => /^[\x21-\x7e]{1,4096}$/.test(String(v ?? '')) ? undefined : '请输入有效的 AT' },
+      { type: 'text', key: 'userId', message: '站点用户 ID', validate: v => /^[1-9][0-9]{0,19}$/.test(String(v ?? '').trim()) ? undefined : '请输入数字用户 ID' },
+      { type: 'text', key: 'tokenId', message: '已有模型令牌 ID（可留空自动选择）', validate: v => !String(v ?? '').trim() || /^[A-Za-z0-9_-]{1,128}$/.test(String(v).trim()) ? undefined : '令牌 ID 格式不正确' },
+    ];
+    const addMethod = {
+      type: 'api', keyless: true, label: '手动添加 NewAPI 站点', prompts: addPrompts,
+      async ask(inputs = {}) {
+        const keys = ['providerId','name','siteUrl','accessToken','userId','tokenId'];
+        const next = keys.find(key => inputs[key] === undefined || (key !== 'tokenId' && !String(inputs[key]).trim()));
+        if (next) return addPrompts.find(p => p.key === next);
+        return null;
+      },
+      async authorize(inputs = {}, { signal } = {}) {
+        try {
+          const providerId = String(inputs.providerId ?? '').trim();
+          const name = String(inputs.name ?? '').trim();
+          const siteUrl = siteBase({ siteUrl: String(inputs.siteUrl ?? '').trim() });
+          const userId = String(inputs.userId ?? '').trim();
+          const accessToken = String(inputs.accessToken ?? '').trim();
+          const tokenId = String(inputs.tokenId ?? '').trim() || undefined;
+          if (!/^[a-z][a-z0-9-]{0,63}$/.test(providerId) || providerId === ADD_SITE_ID) throw new LoginError('站点 ID 不可用。');
+          const conflict = await addSiteConflict(paths, providerId);
+          if (conflict) throw new LoginError(conflict);
+          const cfg = await readJson(paths.accounts, { accounts: [] });
+          validateConfig(cfg);
+          if (cfg.accounts.some(a => a.providerId === providerId)) throw new LoginError('站点 ID 已存在。');
+          if (cfg.accounts.some(a => siteBase(a) === siteUrl && String(a.userId) === userId)) throw new LoginError('同一站点和用户已经添加。');
+          const account = { providerId, name, siteUrl, userId, accessToken, tokenId, enabled: true, nativeProvider: true, checkinEnabled: true, noticeEnabled: true };
+          validateConfig({ accounts: [account] });
+          signal?.throwIfAborted();
+          const selected = await syncExisting({ fetchBalance, listTokens, readTokenKey }, account, { tokenId, signal });
+          await hubOf(paths).add(account);
+          siteSlots.delete(paths.base);
+          const record = signInRecord({ ...account, username: account.userId }, { ...selected, reference: false, legacyId: providerId });
+          record.accountId = accountLabel(account);
+          return { type: 'success', provider: providerId, accountId: record.accountId, uid: record.uid, refresh: '', expires: 0, access: record.access, metadata: record.metadata };
+        } catch (e) {
+          return { type: 'failed', error: e instanceof LoginError ? e.message : '站点请求或配置异常，未保存账号。' };
+        }
+      },
+    };
+    return {
+      config: async cfg => { cfg.provider ??= {}; cfg.provider[ADD_SITE_ID] = { name: '手动添加 NewAPI 站点', website: '', npm: '@ai-sdk/openai-compatible', api: '', models: {} }; },
+      auth: { provider: ADD_SITE_ID, icon: NEWAPI_ICON, single: true, methods: [addMethod] },
+      provider: { id: ADD_SITE_ID, models: async () => ({}) },
+    };
+  }
+
   const providerId = siteProviderId(site);
   const hub = hubOf(paths);
   const store = accountStore(paths, readJson, providerId);

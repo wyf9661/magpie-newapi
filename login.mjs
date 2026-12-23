@@ -40,7 +40,7 @@ async function passwordLogin(io, site, inputs, signal) {
   const userId = data?.user?.id ?? data?.id ?? data?.user_id;
   const accessToken = data?.access_token ?? data?.accessToken;
   if (!validId(userId) || !validAT(accessToken) || accessToken === password) fail('站点未返回可用的访问令牌和用户 ID，请改用 AT。');
-  return { userId: String(userId), accessToken };
+  return { userId: String(userId), accessToken, username };
 }
 
 // A token may authorize inference only when the site explicitly reports that it

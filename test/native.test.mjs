@@ -39,7 +39,7 @@ test('each configured site has its own provider id and no aggregate NewAPI place
   assert.equal(hooks.auth.provider, id);
   assert.equal(hooks.auth.single, true);
   assert.equal(config.provider[id].name, siteLabel(first));
-  assert.equal(config.provider[id].name, first.name);
+  assert.notEqual(config.provider[id].name, first.name);
   assert.equal(config.provider[id].website, 'https://s0.example');
   assert.equal(hooks.auth.icon, NEWAPI_ICON);
   assert.ok(NEWAPI_ICON.startsWith('data:image/svg+xml,'));
@@ -75,6 +75,10 @@ test('the legacy newapi route ID remains bound only to its one verified site', a
 
 test('19-site manifest has no credentials; import and repeat preserve files, identities and manual check-in', async t => {
   const { paths, directory, hooks, cfg, store } = await setup(t);
+  const slot = await plugin.server({ directory, project: { id: 'magpie' } }, {}, 19);
+  assert.equal(slot.auth.provider, 'newapi-add');
+  assert.equal(slot.auth.methods[0].label, '手动添加 NewAPI 站点');
+  assert.ok(slot.auth.methods[0].prompts.some(p => p.key === 'accessToken' && p.type === 'password'));
   const snapshot = async () => Promise.all([paths.accounts, paths.providers, paths.state, paths.history, join(paths.claims, 'existing')].map(f => readFile(f, 'utf8')));
   const before = await snapshot();
   const file = JSON.stringify(manifest(cfg));

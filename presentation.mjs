@@ -5,8 +5,16 @@ import { siteBase } from './core.mjs';
 export const NEWAPI_ICON = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).magpie.icon;
 
 export function siteLabel(site) {
-  const name = typeof site.name === 'string' ? site.name.trim() : '';
-  if (name) return name;
   const url = new URL(siteBase(site));
-  return url.host + (url.pathname === '/' ? '' : url.pathname);
+  const host = url.host + (url.pathname === '/' ? '' : url.pathname);
+  const name = typeof site.name === 'string' ? site.name.trim() : '';
+  return name ? `${name} · ${host}` : host;
+}
+
+export function accountLabel(site) {
+  const user = typeof site.username === 'string' ? site.username.trim() : '';
+  const email = typeof site.email === 'string' ? site.email.trim() : '';
+  const login = user || email || String(site.userId ?? '').trim();
+  const host = new URL(siteBase(site)).host;
+  return login ? `${login} · ${host}` : host;
 }

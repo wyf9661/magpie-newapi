@@ -23,6 +23,7 @@ async function setup(t) {
   const paths = io.pathsOf(directory);
   const site = { providerId: 'a', name: 'A', siteUrl: 'https://a.example/team', userId: '42', accessToken: 'nap_management-fixture' };
   await io.writeJsonAtomic(paths.accounts, { accounts: [site] });
+  await io.writeJsonAtomic(paths.providers, { providers: [], groups: [] });
   const { auth } = await plugin.server({ directory });
   const calls = [];
   const options = {};
@@ -53,6 +54,22 @@ async function setup(t) {
   return { auth, calls, options, paths, login, directory, site, store: accountStore(paths, io.readJson) };
 }
 
+
+test('manual add slot exposes validated NewAPI site fields and rejects provider conflicts', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'newapi-add-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const paths = io.pathsOf(directory);
+  await io.writeJsonAtomic(paths.accounts, { accounts: [{ providerId: 'site-a', name: 'A', siteUrl: 'https://a.example', userId: '42', accessToken: 'nap_management-fixture' }] });
+  await io.writeJsonAtomic(paths.providers, { providers: [], groups: [{ id: 'taken', members: [] }] });
+  const { auth } = await plugin.server({ directory }, {}, 1);
+  assert.equal(auth.provider, 'newapi-add');
+  assert.deepEqual(auth.methods[0].prompts.map(p => p.key), ['providerId', 'name', 'siteUrl', 'accessToken', 'userId', 'tokenId']);
+  assert.equal((await auth.methods[0].ask({})).key, 'providerId');
+  const result = await auth.methods[0].authorize({ providerId: 'taken', name: 'Conflict', siteUrl: 'https://b.example', accessToken: 'nap_management-fixture', userId: '43' });
+  assert.equal(result.type, 'failed');
+  assert.match(result.error, /供应商|路由组/);
+});
+
 test('password and AT login methods use the same site identity; only selected existing key and AT persist', async t => {
   const { auth, login, calls, directory, store, site } = await setup(t);
   assert.equal(auth.methods.length, 2);
@@ -72,7 +89,7 @@ test('password and AT login methods use the same site identity; only selected ex
   assert.equal(b.access, accessToken);
   assert.equal(auth.same(a, b), true);
   assert.deepEqual(calls.map(c => c.path), ['/api/user/self', '/api/token/', '/api/token/5/key']);
-  assert.deepEqual(await readdir(directory), ['newapi-checkin']);
+  assert.deepEqual((await readdir(directory)).filter(x => x !== 'providers.json'), ['newapi-checkin']);
   const restored = await store.resolve(JSON.parse(JSON.stringify(b)));
   assert.equal(restored.site.siteUrl, 'https://a.example/team');
   assert.equal(restored.key, b.metadata.modelKey);
