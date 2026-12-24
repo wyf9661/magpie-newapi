@@ -121,3 +121,9 @@ test('canonical URL and UID identify a site; reject stale manifests, conflicting
   for (const text of [file, '{', JSON.stringify(cfg)]) assert.equal((await hooks.auth.import([text]))[0].type, 'failed');
   assert.equal(manualOnly({ ...a, siteUrl: 'https://anyrouter.top', checkinEnabled: true }), true);
 });
+
+test('disabled standard check-in endpoint is reported inactive', () => {
+  const result = io.classifyFailure(200, 'Check-in feature is not enabled', { success: false }, '');
+  assert.equal(result.outcome, 'inactive');
+  assert.equal(result.code, 'inactive');
+});

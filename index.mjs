@@ -301,6 +301,9 @@ function classifyFailure(status, message, data, responseText = "") {
   if (status === 429) return outcomeOf("error", "rate", "站点限流，稍后再试");
   if (!data) return outcomeOf("error", "shape", `站点返回非 JSON（http ${status}，可能被盾拦截）`);
   const text = String(message ?? "");
+  if (/check[-\s]?in feature is not enabled|签到功能未开启/i.test(text)) {
+    return outcomeOf("inactive", "inactive", "站点未开启标准签到");
+  }
   if (/余额.{0,8}(过高|超限|上限|超出)|超过.{0,8}(元|额度).{0,8}(无法|不能|不可|请)|余额.{0,4}门槛|balance.{0,12}(too high|exceed)/i.test(text)) {
     return outcomeOf("waiting", "balance", "站点判定余额过高，等待余额下降后再签");
   }
