@@ -6,7 +6,7 @@ import { mkdir, readFile, writeFile, rename, unlink, stat, open, rmdir } from "n
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { accountDay, assertProviderId, endpointBase, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
 import { assertBinding, createHub, idsIn, ownPluginSpec, pluginItems, pluginItemIds } from "./hub.mjs";
 
@@ -1200,6 +1200,16 @@ async function tick(paths) {
 let timer = null;
 const siteSlots = new Map();
 
+function scheduleHostRelist(providerId) {
+  // The host enumerates config/auth hook slots when the plugin loads. A new
+  // site added at runtime needs one off/on cycle before its provider is
+  // visible; run it in a detached child that survives this plugin restart.
+  const script = 'sleep 2; "$1" plugin off magpie-newapi-checkin; "$1" plugin on magpie-newapi-checkin; ' +
+    'i=0; while [ "$i" -lt 30 ]; do "$1" provider show "$2" >/dev/null 2>&1 && "$1" provider set "$2" billing=payg && break; i=$((i+1)); sleep 1; done';
+  spawn('/bin/sh', ['-c', script, 'magpie-newapi-relist', MAGPIE_BIN, providerId],
+    { detached: true, stdio: 'ignore' }).unref();
+}
+
 async function addSiteIds(paths) {
   const used = new Set([ADD_SITE_ID]);
   for (const id of idsIn(await readJson(paths.providers, null), 'providers')) used.add(id);
@@ -1293,6 +1303,7 @@ async function server(input, options = {}, slot = 0) {
   let site;
   try { site = await siteAtSlot(paths, slot); } catch { return {}; }
   if (!site) return {};
+  const hostManaged = input?.project?.id === "magpie";
   if (site.isAddSite) {
     const addPrompts = [
       { type: 'text', key: 'name', message: '站点名称', validate: v => String(v ?? '').trim() ? undefined : '请输入站点名称' },
@@ -1334,6 +1345,7 @@ async function server(input, options = {}, slot = 0) {
           const record = signInRecord({ ...account, username: selected.balance?.username, email: selected.balance?.email, group: selected.balance?.group }, { ...selected, reference: false, legacyId: providerId });
           await hubOf(paths).add(account);
           siteSlots.delete(paths.base);
+          if (hostManaged) scheduleHostRelist(providerId);
           return { type: 'success', provider: providerId, accountId: record.accountId, uid: record.uid, refresh: '', expires: 0, access: record.access, metadata: record.metadata };
         } catch (e) {
           return { type: 'failed', error: e instanceof LoginError ? e.message : '站点请求或配置异常，未保存账号。' };
