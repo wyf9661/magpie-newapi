@@ -52,6 +52,8 @@ export function createUsage(store, io) {
     const balance = await io.fetchBalance(site, signal).catch(() => null);
     const verified = balance && String(balance.id) === String(site.userId);
     if (!verified) {
+      card.user = '';
+      card.plan = '';
       card.error = balance ? '用户 ID 不符，请重新登录' : '余额不可用，请检查站点或登录状态';
       windows.push(row('模型', '未验证账号'));
       return card;
