@@ -1,5 +1,5 @@
 {
-  "name": "magpie-newapi-checkin",
+  "name": "magpie-newapi",
   "version": "2.2.1",
   "description": "Independent per-site NewAPI providers for Magpie with isolated models, balances and daily check-in.",
   "scripts": {

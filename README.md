@@ -1,8 +1,8 @@
-# magpie-newapi-checkin
+# magpie-newapi
 
 插件 ID 为 `newapi-checkin`；每个已配置的 NewAPI 站点会在 Magpie 中注册一个**独立 provider**，独立登录、配置、模型目录、请求路由、额度和签到。没有聚合型 NewAPI 总 provider；同名模型只在各站自己的 provider 下出现，不合并为跨站列表。
 
-插件 ID 保持 `newapi-checkin`。旧数据仍在 `<Magpie config>/newapi-checkin/`；无需换包名或原地重写旧 provider 配置。
+包名为 `magpie-newapi`；插件 ID 保持 `newapi-checkin`，旧数据仍在 `<Magpie config>/newapi-checkin/`，无需原地重写旧 provider 配置。
 
 ## 登录与旧站接入
 

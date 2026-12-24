@@ -10,7 +10,7 @@ const has = (o, key) => Object.hasOwn(o ?? {}, key);
 const cleanKey = key => typeof key === 'string' && /^[A-Za-z0-9_-]{8,512}$/.test(key) && !/^nap_/i.test(key) && !key.includes('*') ? (key.startsWith('sk-') ? key : `sk-${key}`) : null;
 const normalizedSiteKey = value => cleanKey(value) || (typeof value === 'string' && /^nap_[^\s]{1,4096}$/i.test(value) ? value : null);
 const magpieId = value => /^[a-z0-9][a-z0-9-]{0,127}$/.test(String(value ?? ''));
-const OWN_PLUGIN_SPEC = /^github:wyf9661\/magpie-newapi-checkin(?:#[A-Za-z0-9._/-]+)?$/i;
+const OWN_PLUGIN_SPEC = /^github:wyf9661\/magpie-newapi(?:-checkin)?(?:#[A-Za-z0-9._/-]+)?$/i;
 export const ownPluginSpec = spec => OWN_PLUGIN_SPEC.test(String(spec ?? ''));
 export const idsIn = (doc, field) => {
   const value = doc?.[field];

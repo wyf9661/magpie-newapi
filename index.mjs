@@ -1207,7 +1207,7 @@ function scheduleHostRelist(providerId) {
   // The host enumerates config/auth hook slots when the plugin loads. A new
   // site added at runtime needs one off/on cycle before its provider is
   // visible; run it in a detached child that survives this plugin restart.
-  const script = 'sleep 2; "$1" plugin off magpie-newapi-checkin; "$1" plugin on magpie-newapi-checkin; ' +
+  const script = 'sleep 2; "$1" plugin off magpie-newapi; "$1" plugin on magpie-newapi; ' +
     'i=0; while [ "$i" -lt 30 ]; do "$1" provider show "$2" >/dev/null 2>&1 && "$1" provider set "$2" billing=payg && break; i=$((i+1)); sleep 1; done';
   spawn('/bin/sh', ['-c', script, 'magpie-newapi-relist', MAGPIE_BIN, providerId],
     { detached: true, stdio: 'ignore' }).unref();

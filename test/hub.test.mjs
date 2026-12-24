@@ -23,7 +23,11 @@ function boundProvider(key = 'fixture-inference-key') {
 test('plugin ownership matching is exact', () => {
   assert.equal(ownPluginSpec('github:wyf9661/magpie-newapi-checkin'), true);
   assert.equal(ownPluginSpec('github:wyf9661/magpie-newapi-checkin#feature/refactor'), true);
+  assert.equal(ownPluginSpec('github:wyf9661/magpie-newapi'), true);
+  assert.equal(ownPluginSpec('github:wyf9661/magpie-newapi#feature/refactor'), true);
+  assert.equal(ownPluginSpec('github:wyf9661/magpie-newapi-fork#abc'), false);
   assert.equal(ownPluginSpec('github:other/magpie-newapi-checkin#abc'), false);
+  assert.equal(ownPluginSpec('github:other/magpie-newapi#abc'), false);
   const normalized = pluginItems({ registryKey: { id: 'value-id', spec: 'github:someone/external' } });
   assert.deepEqual(pluginItemIds(normalized[0]).sort(), ['registryKey', 'value-id']);
 });
@@ -58,7 +62,7 @@ test('add rejects object-shaped route groups and unrelated plugin specs', async 
   const { paths, hub } = await fixture(t, { accounts: [] });
   await api.writeJsonAtomic(paths.providers, { providers: {}, groups: { taken: { members: [] } } });
   await api.writeJsonAtomic(join(paths.base, '..', 'plugin-providers.json'), {
-    ownAdd: { id: 'newapi-add', spec: 'github:wyf9661/magpie-newapi-checkin#abc' },
+    ownAdd: { id: 'newapi-add', spec: 'github:wyf9661/magpie-newapi#abc' },
     'registry-plugin-taken': { id: 'plugin-taken', spec: 'github:someone/magpie-newapi-checkin-fork#abc' },
     'registry-exact-taken': { id: 'exact-taken', spec: 'github:someone/other-plugin#abc' },
   });
