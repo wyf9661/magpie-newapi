@@ -196,17 +196,6 @@ test('temporary quota never toggles an unmanaged legacy provider', async t => {
   assert.equal(called, false);
 });
 
-test('all management actions are registered as tools with constrained argument schemas', async t => {
-  const { paths, hub } = await fixture(t);
-  const tools = api.createTools(hub, paths);
-  for (const name of ['newapi_sites', 'newapi_site_add', 'newapi_site_update', 'newapi_site_remove', 'newapi_provider', 'newapi_checkin', 'newapi_refresh', 'newapi_notices', 'newapi_notices_read']) {
-    assert.ok(tools[name], `missing ${name}`);
-    assert.equal(tools[name].args.type, 'object');
-  }
-  assert.ok(tools.newapi_site_add.args.properties.apiKey);
-  assert.ok(tools.newapi_site_remove.args.required.includes('confirm'));
-});
-
 test('provider conflict and mismatched identity never change routing', async t => {
   const { paths } = await fixture(t);
   await api.writeJsonAtomic(paths.providers, { providers: [{ ...boundProvider(), chat: 'https://wrong.example/v1', key: 'private' }] });

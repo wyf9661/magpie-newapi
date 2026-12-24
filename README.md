@@ -20,7 +20,7 @@
 
 所有界面调整只使用插件原生扩展契约，不修改或注入 Magpie 核心逻辑。插件列表中的“承载、工具、供应商”等元信息由 Magpie 根据真实注册内容生成，没有插件侧隐藏字段；本插件不会通过删除 provider、登录方式或管理工具来隐藏它们。精简名称不改变 provider ID、账号 UID、登录凭据、模型前缀或路由。
 
-每个站点 provider 的账号卡单独展示本站余额、累计用量、签到状态及奖励、临时额度/到期时间和模型目录。模型返回裸 ID，由 Magpie 使用该站点 provider 前缀（例如 `newapi/deepseek` 或 `caroline/deepseek`），不同 provider 之间的相同裸 ID 互不合并。
+每个站点 provider 的账号卡单独展示本站余额、累计用量、临时额度/到期时间和模型目录；签到状态由独立的原生 `auth.checkin` 承载。模型返回裸 ID，由 Magpie 使用该站点 provider 前缀（例如 `newapi/deepseek` 或 `caroline/deepseek`），不同 provider 之间的相同裸 ID 互不合并。
 
 推理加载器会验证模型确实在当前站点成功目录内，重新确认站点、用户、key 和临时额度，拒绝跨站模型、跨站 URL、额外端点和未绑定 key；请求中的入站授权头、Cookie 和 user ID 不透传。目录缓存、登录、配置和请求均按站点 provider 隔离；目录获取失败时显式返回空目录。模型目录和推理请求沿用该 Magpie provider 的订阅代理；旧站配置中的站点 proxy 也按站点隔离。
 

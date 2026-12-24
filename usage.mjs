@@ -1,10 +1,8 @@
 import { accountDay, summarizeBonus, summarizeGrants } from './core.mjs';
-import { identity } from './accounts.mjs';
 import { catalog } from './routing.mjs';
+import { accountLabel as presentationAccountLabel, accountText } from './presentation.mjs';
 
 const outcomes = { success: 'claimed', already: 'done', inactive: 'inactive', waiting: 'ineligible', captcha: 'captcha' };
-const labels = { success: '已签到', already: '已签到', inactive: '站点未开启', pending: '今日未签',
-  captcha: '需手动验证', waiting: '待领取', error: '状态未知' };
 const money = value => '$' + value.toFixed(4).replace(/(\.\d{2}\d?)0$/, '$1').replace(/(\.\d{2})0$/, '$1');
 const unit = site => site.quotaPerUsd ?? 500000;
 const row = (name, display, extra) => ({ name, display, used: null, ...extra });
@@ -13,12 +11,6 @@ const inactive = { outcome: 'inactive', message: '自动签到已关闭，请在
 function quota(payload) {
   try { return payload?.grants !== undefined ? summarizeGrants(payload.grants) : summarizeBonus(payload); }
   catch { return null; }
-}
-
-function statusText(result, site) {
-  const label = labels[result?.outcome] ?? '状态未知';
-  return result?.rewardQuota > 0 && Number.isFinite(result.rewardQuota)
-    ? label + ' +' + money(result.rewardQuota / unit(site)) : label;
 }
 
 async function modelText(io, context, provider, signal) {
@@ -48,34 +40,31 @@ export function createUsage(store, io) {
 
   async function usage(getAuth, provider, { signal } = {}) {
     let context;
-    try { context = await store.resolve(await getAuth()); }
-    catch { return { error: '账号绑定已变更，请重新登录' }; }
-    const { site, cfg, checkable, enabled } = context;
+    let auth;
+    try {
+      auth = await getAuth();
+      context = await store.resolve(auth);
+    } catch { return { user: '', plan: '', windows: [], error: '账号绑定已变更，请重新登录' }; }
+    const { site, cfg, enabled } = context;
     const windows = [];
-    const card = { user: site.name || identity(site).accountId, plan: site.name, windows };
+    const card = { user: presentationAccountLabel(site), plan: site.group || auth.metadata?.plan || '', windows };
     if (!enabled) return { ...card, error: cfg.dryRun ? '试运行，未查询站点' : '账号已停用' };
-    const today = accountDay(site, cfg);
-    const saved = await io.ledger(site.providerId).catch(() => null);
-    const prior = saved?.checkinAttempts?.date === today ? saved.checkin : null;
     const balance = await io.fetchBalance(site, signal).catch(() => null);
     const verified = balance && String(balance.id) === String(site.userId);
     if (!verified) {
       card.error = balance ? '用户 ID 不符，请重新登录' : '余额不可用，请检查站点或登录状态';
-      if (balance || !checkable) windows.push(row('签到', checkable ? '身份不符，未查询' : '手动签到'));
-      else windows.push(row('签到', prior ? '本地记录 · ' + statusText(prior, site) : '状态未知'));
       windows.push(row('模型', '未验证账号'));
       return card;
     }
+    if (balance.username) card.user = accountText(balance.username);
+    else if (balance.email) card.user = accountText(balance.email);
+    if (balance.group) card.plan = accountText(balance.group);
     card.balance = Number.isFinite(balance.balance) ? money(balance.balance) : '余额未知';
     if (Number.isFinite(balance.usedQuota)) windows.push(row('累计用量', money(balance.usedQuota / unit(site))));
     const [info, models] = await Promise.all([
       enabled ? status(context, signal) : null,
       modelText(io, context, provider, signal),
     ]);
-    const done = ['success', 'already', 'inactive'].includes(prior?.outcome);
-    const showing = done && !info?.result?.rewardQuota ? prior : info?.result;
-    const checkin = showing?.outcome ? statusText(showing, site) : '状态未知';
-    windows.push(row('签到', checkable ? checkin : checkin + ' · 手动'));
     const q = quota(info?.payload);
     if (q) {
       const available = money(q.available / unit(site));

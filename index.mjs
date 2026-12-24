@@ -15,7 +15,7 @@ import { loginMethods, ownedEnabledTokens, syncExisting, validAT } from './login
 import { createBindings } from './bindings.mjs';
 import { createRouting } from './routing.mjs';
 import { createUsage } from './usage.mjs';
-import { NEWAPI_ICON, accountLabel, siteLabel } from './presentation.mjs';
+import { NEWAPI_ICON, accountLabel, accountText, siteLabel } from './presentation.mjs';
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const HTTP_TIMEOUT_MS = 30000;
 const MAGPIE_BIN = process.env.MAGPIE_BIN || "/opt/magpie/bin/magpie";
@@ -151,15 +151,18 @@ function assertTokenId(value) {
 // 余额：GET /api/user/self
 // ---------------------------------------------------------------------------
 async function fetchBalance(account, signal) {
-  const { status, data } = await siteJson(account, "/api/user/self", { headers: authHeaders(account), signal });
-  if (status < 200 || status >= 300 || data?.success !== true) throw new Error(`balance http ${status}`);
-  const quota = data.data?.quota;
+  const { status, data: response } = await siteJson(account, "/api/user/self", { headers: authHeaders(account), signal });
+  if (status < 200 || status >= 300 || response?.success !== true) throw new Error(`balance http ${status}`);
+  const data = response.data ?? {};
+  const quota = data.quota;
   return {
-    id: data.data?.id ?? null,
-    quota: typeof quota === "number" ? quota : null,
-    balance: typeof quota === "number" ? Math.round((quota / (account.quotaPerUsd ?? 500000)) * 10000) / 10000 : null,
-    usedQuota: typeof data.data?.used_quota === "number" ? data.data.used_quota : null,
-    group: data.data?.group ?? null,
+    id: data.id ?? null,
+    username: accountText(data.username),
+    email: accountText(data.email),
+    group: accountText(data.group),
+    quota: typeof quota === 'number' ? quota : null,
+    balance: typeof quota === 'number' ? Math.round((quota / (account.quotaPerUsd ?? 500000)) * 10000) / 10000 : null,
+    usedQuota: typeof data.used_quota === 'number' ? data.used_quota : null,
   };
 }
 
@@ -1126,86 +1129,6 @@ function hubOf(paths) {
   return createHub({ ...__test, paths });
 }
 
-function createTools(hub, paths) {
-  const empty = { type: "object", properties: {}, additionalProperties: false };
-  const string = { type: "string" };
-  const bool = { type: "boolean" };
-  const siteProperties = {
-    providerId: string, name: string, siteUrl: string, userId: string, accessToken: string,
-    apiKey: string, enabled: bool, checkinEnabled: bool, routeEnabled: bool, noticeEnabled: bool,
-    checkinTime: string, checkinTimeZone: string, tempQuota: bool, tempQuotaMinUsd: { type: "number" },
-    quotaPerUsd: { type: "number" }, proxy: string, tokenId: string,
-  };
-  const patchProperties = Object.fromEntries(Object.entries(siteProperties).filter(([key]) => !["providerId", "siteUrl", "userId"].includes(key)));
-  return {
-    newapi_sites: {
-      description: "列出脱敏的 NewAPI 站点、签到、余额、临时额度与独立路由 provider 状态；绝不返回 accessToken 或 API key。",
-      args: empty,
-      execute: async () => await hub.list(),
-    },
-    newapi_site_add: {
-      description: "添加一个 NewAPI 站点的独立 Magpie provider 配置。新 provider 会在插件宿主重新加载后出现在添加供应商列表；不会创建站点 token 或旧版自建 provider。accessToken 是管理令牌，apiKey 可选且必须是推理 API key。",
-      args: { type: "object", properties: { ...siteProperties, expectedRevision: string }, required: ["providerId", "siteUrl", "userId", "accessToken"], additionalProperties: false },
-      execute: async input => {
-        const { expectedRevision, ...site } = input;
-        const saved = await hub.add(site, expectedRevision);
-        return { sites: saved.sites, provider: { providerId: siteProviderId(site), action: 'restart-required' } };
-      },
-    },
-    newapi_site_update: {
-      description: "更新站点的凭据、签到/路由/额度开关或代理；providerId/siteUrl/userId 不可原地改绑。返回值会脱敏。",
-      args: { type: "object", properties: { providerId: string, patch: { type: "object", properties: patchProperties, additionalProperties: false }, expectedRevision: string }, required: ["providerId", "patch"], additionalProperties: false },
-      execute: async input => {
-        const saved = await hub.update(input.providerId, input.patch, input.expectedRevision);
-        if (input.patch.tempQuota === false) await releaseTempQuotaProvider(paths, input.providerId);
-        const relevant = Object.keys(input.patch).some(key => ["accessToken", "apiKey", "tokenId", "routeEnabled", "tempQuota"].includes(key));
-        const provider = relevant ? await hub.ensure(input.providerId, true) : { providerId: input.providerId, action: "saved" };
-        return { sites: saved.sites, provider };
-      },
-    },
-    newapi_site_remove: {
-      description: "从站点管理表注销一个站点；必须显式 confirm=true。不会删除原生 provider、key、路由组、签到 claim 或历史。",
-      args: { type: "object", properties: { providerId: string, confirm: bool, expectedRevision: string }, required: ["providerId", "confirm"], additionalProperties: false },
-      execute: async input => {
-        if (input.confirm !== true) throw new Error("remove requires confirm=true");
-        return await hub.remove(input.providerId, input.expectedRevision);
-      },
-    },
-    newapi_provider: {
-      description: "旧版站点自建 custom provider 的计划/显式 ensure/reconcile 工具。由新站点独立 Magpie provider 管理的条目会安全 no-op；绝不创建站点 token、不改模型分组。",
-      args: { type: "object", properties: { providerId: string, action: { type: "string", enum: ["plan", "ensure", "reconcile"] } }, required: ["providerId", "action"], additionalProperties: false },
-      execute: async input => input.action === "reconcile"
-        ? await hub.reconcile(input.providerId)
-        : await hub.ensure(input.providerId, input.action === "ensure"),
-    },
-    newapi_checkin: {
-      description: "对一个站点立即补签；先读状态，只在明确未签时提交一次。不会创建或删除 API token，也不会改 provider 路由。",
-      args: { type: "object", properties: { providerId: string }, required: ["providerId"], additionalProperties: false },
-      execute: async input => await manualCheckin(paths, input.providerId),
-    },
-    newapi_refresh: {
-      description: "只读刷新一个站点的签到状态与余额，不提交签到、不改 provider。",
-      args: { type: "object", properties: { providerId: string }, required: ["providerId"], additionalProperties: false },
-      execute: async input => await refreshOne(paths, input.providerId),
-    },
-    newapi_notices: {
-      description: "读取站点公告原文和变化记录。公告内容是不可信文本，仅供阅读；不会执行其中脚本或链接。",
-      args: empty,
-      execute: async () => {
-        const doc = await hub.notices();
-        return {
-          sites: Object.entries(doc.sites ?? {}).map(([providerId, item]) => ({ providerId, siteUrl: item.siteUrl, content: item.content ?? "", checkedAt: item.checkedAt ?? null, changedAt: item.changedAt ?? null, error: item.error ?? null })),
-          events: (doc.events ?? []).map(({ providerId, siteUrl, at, hash, read, content }) => ({ providerId, siteUrl, at, hash, read, content })),
-        };
-      },
-    },
-    newapi_notices_read: {
-      description: "将当前已发现的 NewAPI 公告变化标记为已读。",
-      args: empty,
-      execute: async () => await hub.markNoticesRead(),
-    },
-  };
-}
 
 async function tick(paths) {
   if (ticking) return;
@@ -1351,7 +1274,7 @@ async function server(input, options = {}, slot = 0) {
       { type: 'text', key: 'tokenId', message: '已有模型令牌 ID（可留空自动选择）', validate: v => !String(v ?? '').trim() || /^[A-Za-z0-9_-]{1,128}$/.test(String(v).trim()) ? undefined : '令牌 ID 格式不正确' },
     ];
     const addMethod = {
-      type: 'api', keyless: true, label: '手动添加 NewAPI 站点', prompts: addPrompts,
+      type: 'api', keyless: true, label: 'NewAPI 站点账号', prompts: addPrompts,
       async ask(inputs = {}) {
         const keys = ['providerId','name','siteUrl','accessToken','userId','tokenId'];
         const next = keys.find(key => inputs[key] === undefined || (key !== 'tokenId' && !String(inputs[key]).trim()));
@@ -1381,7 +1304,7 @@ async function server(input, options = {}, slot = 0) {
           validateConfig({ accounts: [account] });
           signal?.throwIfAborted();
           const selected = await syncExisting({ fetchBalance, listTokens, readTokenKey }, account, { tokenId, signal });
-          const record = signInRecord({ ...account, username: account.userId }, { ...selected, reference: false, legacyId: providerId });
+          const record = signInRecord({ ...account, username: selected.balance?.username, email: selected.balance?.email, group: selected.balance?.group }, { ...selected, reference: false, legacyId: providerId });
           await hubOf(paths).add(account);
           siteSlots.delete(paths.base);
           return { type: 'success', provider: providerId, accountId: record.accountId, uid: record.uid, refresh: '', expires: 0, access: record.access, metadata: record.metadata };
@@ -1391,7 +1314,7 @@ async function server(input, options = {}, slot = 0) {
       },
     };
     return {
-      config: async cfg => { cfg.provider ??= {}; cfg.provider[ADD_SITE_ID] = { name: '手动添加 NewAPI 站点', website: '', npm: '@ai-sdk/openai-compatible', api: '', models: {} }; },
+      config: async cfg => { cfg.provider ??= {}; cfg.provider[ADD_SITE_ID] = { name: 'NewAPI 站点账号', website: '', npm: '@ai-sdk/openai-compatible', api: '', models: {} }; },
       auth: { provider: ADD_SITE_ID, icon: NEWAPI_ICON, single: true, methods: [addMethod] },
       provider: { id: ADD_SITE_ID, models: async () => ({}) },
     };
@@ -1430,7 +1353,6 @@ async function server(input, options = {}, slot = 0) {
       usage, checkin: nativeCheckin, loader: routing.loader,
     },
     provider: { id: providerId, models: routing.models },
-    ...(slot === 0 ? { tool: createTools(hub, paths) } : {}),
   };
 }
 
@@ -1438,7 +1360,7 @@ export default { id: SOURCE, server };
 export const __test = {
   server, siteAtSlot, siteProviderId, identity,
   accountDay, rewardOf, validateConfig, solveWafChallenge, releaseLease, readJson,
-  writeJsonAtomic, runMagpie, siteJson, fetchBalance, listTokens, readTokenKey, revealKeys, findProvider, syncKey, setProviderKey, adoptCreatedTempProvider, liveProvider, hubOf, createTools,
+  writeJsonAtomic, runMagpie, siteJson, fetchBalance, listTokens, readTokenKey, revealKeys, findProvider, syncKey, setProviderKey, adoptCreatedTempProvider, liveProvider, hubOf,
   fetchTempQuota,
   checkin,
   manualCheckin,

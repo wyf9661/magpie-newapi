@@ -7,14 +7,20 @@ export const NEWAPI_ICON = JSON.parse(readFileSync(new URL('./package.json', imp
 export function siteLabel(site) {
   const url = new URL(siteBase(site));
   const host = url.host + (url.pathname === '/' ? '' : url.pathname);
-  const name = typeof site.name === 'string' ? site.name.trim() : '';
+  const name = accountText(site.name, 120);
   return name ? `${name} · ${host}` : host;
 }
 
+export function accountText(value, max = 200) {
+  return typeof value === 'string'
+    ? value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+    : '';
+}
+
 export function accountLabel(site) {
-  const user = typeof site.username === 'string' ? site.username.trim() : '';
-  const email = typeof site.email === 'string' ? site.email.trim() : '';
-  const login = user || email || String(site.userId ?? '').trim();
+  const user = accountText(site.username);
+  const email = accountText(site.email);
+  const login = user || email;
   const host = new URL(siteBase(site)).host;
-  return login ? `${login} · ${host}` : host;
+  return login || `${String(site.userId ?? '').trim()} · ${host}`;
 }

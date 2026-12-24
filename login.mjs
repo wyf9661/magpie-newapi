@@ -69,7 +69,8 @@ export async function syncExisting(io, site, { tokenId, signal } = {}) {
   if (!tokenIdOK(id) || item.user_id == null || String(item.user_id) !== String(site.userId)) fail('模型令牌归属未能确认，已停止同步。');
   const key = modelKey(await io.readTokenKey(site, item.id, signal), site.accessToken);
   if (!key) fail('未能读取指定的模型令牌，未更改账号。');
-  return { key, tokenId: id, balance };
+  return { key, tokenId: id, balance,
+    username: balance.username || '', email: balance.email || '', group: balance.group || '' };
 }
 
 export function loginMethods(store, io, fixedSite, providerId = siteProviderId(fixedSite)) {
@@ -91,10 +92,15 @@ export function loginMethods(store, io, fixedSite, providerId = siteProviderId(f
       if (!legacy || legacy.providerId !== fixedSite.providerId || legacy.enabled === false) fail('该站点配置不存在或已停用。');
       const account = { ...legacy, ...site };
       validateConfig({ accounts: [account] });
+      const previous = await store.previousIdentity(identity(site).uid, providerId);
       const selected = await syncExisting(io, account, { tokenId, signal });
       signal?.throwIfAborted();
       if (kind === 'password' && selected.key === modelKey(inputs.password)) fail('站点响应异常，未保存账号。');
-      return signInRecord(site, { ...selected, legacyId: legacy?.providerId });
+      return signInRecord({ ...site,
+        username: selected.username || site.username || previous.username,
+        email: selected.email || previous.email || site.email,
+        group: selected.group || previous.plan,
+      }, { ...selected, legacyId: legacy?.providerId });
     } catch (e) { return failed(e); }
   }
   // The host's automatic callback stores only the explicitly constructed result,

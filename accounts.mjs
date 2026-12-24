@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { assertProviderId, siteBase, validateConfig } from './core.mjs';
-import { accountLabel, siteLabel } from './presentation.mjs';
+import { accountLabel, accountText, siteLabel } from './presentation.mjs';
 
 export const LEGACY_PROVIDER = 'newapi';
 export const SOURCE = 'newapi-checkin';
@@ -91,6 +91,13 @@ export function signInRecord(site, { key, tokenId, legacyId, reference = false }
   const accountId = accountLabel(site);
   const provider = siteProviderId(site);
   const metadata = { source: SOURCE, providerId: provider, siteUrl: siteBase(site), userId: String(site.userId), reference };
+  const username = accountText(site.username);
+  const email = accountText(site.email);
+  if (username) metadata.username = username;
+  if (email) metadata.email = email;
+  const siteName = accountText(site.name, 120);
+  if (siteName) metadata.siteName = siteName;
+  if (typeof site.group === 'string' && site.group.trim()) metadata.plan = site.group.trim();
   if (legacyId) metadata.legacyId = assertProviderId(legacyId);
   if (tokenId != null) metadata.tokenId = String(tokenId);
   if (key != null) {
@@ -127,7 +134,11 @@ export function accountStore(paths, readJson, expectedProviderId) {
       throw new Error('site binding changed');
     }
     const site = { ...assigned, siteUrl: siteBase(m), userId: String(m.userId),
-      name: legacy.name || siteLabel(legacy), accessToken: m.reference ? legacy.accessToken : auth.access };
+      name: accountText(m.siteName, 120) || legacy.name || siteLabel(legacy),
+      username: accountText(m.username || m.email || legacy.username || legacy.email),
+      email: accountText(m.email || legacy.email),
+      group: accountText(m.plan || legacy.group),
+      accessToken: m.reference ? legacy.accessToken : auth.access };
     validateConfig({ accounts: [site] });
     const key = m.reference ? null : modelKey(m.modelKey, site.accessToken);
     const enabled = cfg.enabled !== false && !cfg.dryRun && site.enabled !== false;
@@ -148,6 +159,24 @@ export function accountStore(paths, readJson, expectedProviderId) {
     });
     return matches.length === 1 && typeof matches[0][1]?.metadata?.tokenId === 'string'
       ? matches[0][1].metadata.tokenId : undefined;
+  }
+
+  async function previousIdentity(uid, providerId) {
+    if (!paths.auth) return {};
+    const saved = await readJson(paths.auth, {});
+    const matches = Object.entries(saved).filter(([key, value]) => {
+      if (!(key === providerId || key.startsWith(providerId + '#')) || value?.metadata?.source !== SOURCE) return false;
+      const metadata = value.metadata;
+      const oldUnscoped = providerId === LEGACY_PROVIDER && metadata.providerId == null;
+      if (metadata.providerId !== providerId && !oldUnscoped) return false;
+      try { return value.uid === uid && identity(metadata).uid === uid; } catch { return false; }
+    });
+    const metadata = matches.length === 1 && matches[0][1]?.metadata;
+    return metadata ? {
+      username: accountText(metadata.username),
+      email: accountText(metadata.email),
+      plan: accountText(metadata.plan),
+    } : {};
   }
 
   // Accept only the exact, locally generated manifest. Never accept a file's
@@ -176,5 +205,5 @@ export function accountStore(paths, readJson, expectedProviderId) {
     }
   }
 
-  return { resolve, importSites, config, previousTokenId, legacy: async uid => existing(await config(), uid) };
+  return { resolve, importSites, config, previousTokenId, previousIdentity, legacy: async uid => existing(await config(), uid) };
 }

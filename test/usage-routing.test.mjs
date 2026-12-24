@@ -36,7 +36,7 @@ async function setup(t, accounts = [site('a')], saved = {}) {
     const call = { path, id, method: init.method, headers, init };
     calls.push(call);
     if (mocks[path]) return mocks[path](call);
-    if (path === '/api/user/self') return ok({ id: 42, quota: id === 'a' ? 750000 : 2000000, used_quota: 125000 });
+    if (path === '/api/user/self') return ok({ id: 42, username: 'alice-' + id, email: id + '@example.test', group: 'plan-' + id, quota: id === 'a' ? 750000 : 2000000, used_quota: 125000 });
     if (path === '/api/user/checkin') return init.method === 'GET' ? ok({ checked_in_today: false }) : ok({ quota_awarded: 25000 });
     if (path === '/api/token/') return ok([{ id: 5, status: 1, user_id: 42 }]);
     if (path === '/api/token/5/key') return ok({ key: 'local-model-' + id });
@@ -59,6 +59,14 @@ function dispatch(loader, model, base = loader.baseURL) {
     headers: { Authorization: 'Bearer incoming', Cookie: 'private', 'New-Api-User': 'wrong', 'x-api-key': 'wrong' } });
 }
 
+test('usage card sanitizes identity and plan fields from the verified balance response', async t => {
+  const { card, mocks } = await setup(t);
+  mocks['/api/user/self'] = () => ok({ id: 42, username: '  alice\nadmin  ', email: 'alice@example.test', group: ' Pro\tPlan ' });
+  const result = await card(signed(site('a')));
+  assert.equal(result.user, 'alice admin');
+  assert.equal(result.plan, 'Pro Plan');
+});
+
 test('separate balances, usage, rewards, grants and bonus; reads do not submit or modify history', async t => {
   const a = site('a'), b = { ...site('b'), quotaPerUsd: 1000000 };
   const { mocks, card, paths, calls } = await setup(t, [a, b]);
@@ -68,8 +76,8 @@ test('separate balances, usage, rewards, grants and bonus; reads do not submit o
   } : { checked_in_today: false, active_bonus: { status: 'active', remaining_amount: 250000, expire_at: expires } });
   const [ca, cb] = await Promise.all([card(signed(a)), card(signed(b))]);
   assert.equal(ca.balance, '$1.50'); assert.equal(cb.balance, '$2.00');
+  assert.equal(ca.user, 'alice-a'); assert.equal(cb.plan, 'plan-b');
   assert.equal(field(ca, '累计用量'), '$0.25'); assert.equal(field(cb, '累计用量'), '$0.125');
-  assert.equal(field(ca, '签到'), '已签到 +$0.10'); assert.equal(field(cb, '签到'), '今日未签');
   assert.equal(field(ca, '临时额度'), '$1.00'); assert.equal(field(cb, '临时额度'), '$0.25');
   assert.equal(ca.windows.find(w => w.name === '临时额度').resetsAt, new Date(expires * 1000).toISOString());
   assert.match(field(ca, '模型'), /2 个.*only-a/); assert.match(field(cb, '模型'), /2 个.*only-b/);
@@ -96,7 +104,6 @@ test('manual-only and disabled stay closed through native hook, legacy manual an
   mocks['/api/user/checkin'] = () => ok({ checked_in_today: false,
     grants: { available: 250000, records: [{ available: 250000, expires_at: expires }] } });
   const manualCard = await card(anyRef);
-  assert.equal(field(manualCard, '签到'), '今日未签 · 手动');
   assert.equal(field(manualCard, '临时额度'), '$0.50');
   const manualModels = await list(signed(a));
   assert.ok(manualModels['only-anyrouter']);
@@ -137,12 +144,14 @@ test('shared lock and per-account claims make host, manual and legacy scheduling
 });
 
 test('identity failure, unknown status and verification challenge never submit, leak or reset the budget', async t => {
-  const { claim, card, mocks, calls, paths } = await setup(t);
+  const { claim, card, mocks, calls, paths, hookFor } = await setup(t);
   const a = signed(site('a'));
   mocks['/api/user/self'] = () => ok({ id: 43, quota: 900000 });
   assert.match((await card(a)).error, /不符/);
   assert.equal((await claim(a)).outcome, 'failed');
   assert.ok(!calls.some(c => c.path.endsWith('/checkin')));
+  const bindingError = await hookFor(a).auth.usage(async () => ({}), {});
+  assert.deepEqual(bindingError, { user: '', plan: '', windows: [], error: '账号绑定已变更，请重新登录' });
   delete mocks['/api/user/self'];
   mocks['/api/user/checkin'] = () => ok({ checked_in_today: null });
   assert.equal((await claim(a)).outcome, 'failed');

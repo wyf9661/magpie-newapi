@@ -16,7 +16,7 @@ const at = { siteUrl, userId: '42', accessToken };
 const json = data => Response.json({ success: true, data });
 const single = [{ id: 5, user_id: 42, status: 1 }];
 
-async function setup(t) {
+async function setup(t, saved = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'newapi-login-'));
   const original = globalThis.fetch;
   t.after(async () => { globalThis.fetch = original; await rm(directory, { recursive: true, force: true }); });
@@ -24,6 +24,7 @@ async function setup(t) {
   const site = { providerId: 'a', name: 'A', siteUrl: 'https://a.example/team', userId: '42', accessToken: 'nap_management-fixture' };
   await io.writeJsonAtomic(paths.accounts, { accounts: [site] });
   await io.writeJsonAtomic(paths.providers, { providers: [], groups: [] });
+  if (Object.keys(saved).length) await io.writeJsonAtomic(paths.auth, saved);
   const { auth } = await plugin.server({ directory });
   const calls = [];
   const options = {};
@@ -122,6 +123,7 @@ test('password and AT login methods use the same site identity; only selected ex
   for (const m of auth.methods) assert.equal(m.prompts.filter(p => p.type === 'password').length, 1);
   const a = await login(pwd);
   assert.equal(a.type, 'success');
+  assert.equal(a.metadata.username, 'local-user');
   assert.equal(a.provider, siteProviderId(site));
   assert.deepEqual(calls.map(c => c.init.method), ['GET', 'POST', 'GET', 'GET', 'POST']);
   assert.ok(calls.every(c => c.init.redirect === 'error' && c.u.origin === 'https://a.example' && c.u.pathname.startsWith('/team/api/')));
@@ -138,6 +140,30 @@ test('password and AT login methods use the same site identity; only selected ex
   const restored = await store.resolve(JSON.parse(JSON.stringify(b)));
   assert.equal(restored.site.siteUrl, 'https://a.example/team');
   assert.equal(restored.key, b.metadata.modelKey);
+});
+
+test('re-login preserves stored identity fields when the balance endpoint omits them', async t => {
+  const { login, paths, site } = await setup(t);
+  const previous = signInRecord({ ...site, username: 'stored-user', email: 'stored@example.test', group: 'Stored Plan' }, { key: inference, tokenId: '5' });
+  await io.writeJsonAtomic(paths.auth, { [previous.provider]: previous });
+  const result = await login(at);
+  assert.equal(result.type, 'success');
+  assert.equal(result.metadata.username, 'stored-user');
+  assert.equal(result.metadata.email, 'stored@example.test');
+  assert.equal(result.metadata.plan, 'Stored Plan');
+});
+
+test('re-login preserves stored identity fields from an unscoped legacy newapi auth record', async t => {
+  const legacySite = { providerId: 'a', name: 'A', siteUrl: 'https://a.example/team', userId: '42', accessToken: 'nap_management-fixture' };
+  const previous = signInRecord({ ...legacySite, username: 'stored-user', email: 'stored@example.test', group: 'Stored Plan' }, { key: inference, tokenId: '5' });
+  previous.metadata.providerId = undefined;
+  previous.metadata.legacyId = legacySite.providerId;
+  const { login } = await setup(t, { newapi: previous });
+  const result = await login(at);
+  assert.equal(result.type, 'success');
+  assert.equal(result.metadata.username, 'stored-user');
+  assert.equal(result.metadata.email, 'stored@example.test');
+  assert.equal(result.metadata.plan, 'Stored Plan');
 });
 
 test('RSA-OAEP/SHA256 when required; no plaintext downgrade on malformed encryption config', async t => {
