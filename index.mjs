@@ -5,7 +5,7 @@
 import { mkdir, readFile, writeFile, rename, unlink, stat, open, rmdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { accountDay, assertProviderId, endpointBase, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
 import { assertBinding, createHub, idsIn, ownPluginSpec, pluginItems, pluginItemIds } from "./hub.mjs";
@@ -1200,6 +1200,35 @@ async function tick(paths) {
 let timer = null;
 const siteSlots = new Map();
 
+async function addSiteIds(paths) {
+  const used = new Set([ADD_SITE_ID]);
+  for (const id of idsIn(await readJson(paths.providers, null), 'providers')) used.add(id);
+  for (const id of idsIn(await readJson(paths.providers, null), 'groups')) used.add(id);
+  const accountCfg = await readJson(paths.accounts, { accounts: [] });
+  if (Array.isArray(accountCfg.accounts)) for (const a of accountCfg.accounts) if (a?.providerId) used.add(a.providerId);
+  const saved = paths.auth ? await readJson(paths.auth, {}) : {};
+  for (const key of Object.keys(saved)) {
+    used.add(key);
+    const base = key.split('#')[0];
+    if (base) used.add(base);
+  }
+  const pluginDoc = await readJson(join(dirname(paths.base), 'plugin-providers.json'), []);
+  for (const id of pluginItems(pluginDoc).filter(item => !ownPluginSpec(item?.spec)).flatMap(pluginItemIds)) if (id) used.add(id);
+  return used;
+}
+
+function derivedProviderId(siteUrl, userId, used) {
+  let host = 'site';
+  try { host = new URL(siteUrl).hostname.replace(/[^a-z0-9-]+/gi, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'site'; } catch {}
+  const prefix = `newapi-${host.slice(0, 40)}`;
+  for (let counter = 0; counter < 1000; counter++) {
+    const digest = createHash('sha256').update(`${siteUrl}\n${userId}\n${counter}`).digest('hex').slice(0, 8);
+    const candidate = `${prefix}-${digest}`.slice(0, 64);
+    if (!used.has(candidate)) return candidate;
+  }
+  throw new LoginError('无法分配站点 ID。');
+}
+
 async function addSiteConflict(paths, providerId) {
   const existing = await readJson(paths.providers, null);
   if (findProvider(existing, ADD_SITE_ID)) return '保留 ID newapi-add 已被现有供应商占用。';
@@ -1266,7 +1295,6 @@ async function server(input, options = {}, slot = 0) {
   if (!site) return {};
   if (site.isAddSite) {
     const addPrompts = [
-      { type: 'text', key: 'providerId', message: '站点 ID（小写字母、数字和短横线）', validate: v => /^[a-z][a-z0-9-]{0,127}$/.test(String(v ?? '').trim()) ? undefined : '请输入有效的站点 ID' },
       { type: 'text', key: 'name', message: '站点名称', validate: v => String(v ?? '').trim() ? undefined : '请输入站点名称' },
       { type: 'text', key: 'siteUrl', message: 'NewAPI 站点地址（例如 https://api.example.com）', validate: v => { try { siteBase({ siteUrl: String(v ?? '').trim() }); return undefined; } catch { return '请输入有效的 HTTPS 站点地址'; } } },
       { type: 'password', key: 'accessToken', message: '系统访问令牌 AT', validate: v => validAT(String(v ?? '')) ? undefined : '请输入有效的系统 AT（不能使用 sk- 模型 key）' },
@@ -1274,26 +1302,25 @@ async function server(input, options = {}, slot = 0) {
       { type: 'text', key: 'tokenId', message: '已有模型令牌 ID（可留空自动选择）', validate: v => !String(v ?? '').trim() || /^[A-Za-z0-9_-]{1,128}$/.test(String(v).trim()) ? undefined : '令牌 ID 格式不正确' },
     ];
     const addMethod = {
-      type: 'api', keyless: true, label: 'NewAPI 站点账号', prompts: addPrompts,
+      type: 'api', keyless: true, label: 'NewAPI', prompts: addPrompts,
       async ask(inputs = {}) {
-        const keys = ['providerId','name','siteUrl','accessToken','userId','tokenId'];
+        const keys = ['name', 'siteUrl', 'accessToken', 'userId', 'tokenId'];
         const next = keys.find(key => inputs[key] === undefined || (key !== 'tokenId' && !String(inputs[key]).trim()));
         if (next) return addPrompts.find(p => p.key === next);
         return null;
       },
       async authorize(inputs = {}, { signal } = {}) {
         try {
-          const providerId = String(inputs.providerId ?? '').trim();
           const name = String(inputs.name ?? '').trim();
           const siteUrl = siteBase({ siteUrl: String(inputs.siteUrl ?? '').trim() });
           const userId = String(inputs.userId ?? '').trim();
           const accessToken = String(inputs.accessToken ?? '').trim();
           const tokenId = String(inputs.tokenId ?? '').trim() || undefined;
-          if (!/^[a-z][a-z0-9-]{0,127}$/.test(providerId) || providerId === ADD_SITE_ID) throw new LoginError('站点 ID 不可用。');
           if (!String(name).trim() || name.length > 120 || /[\x00-\x1f\x7f]/.test(name)) throw new LoginError('站点名称无效。');
           if (!validAT(accessToken)) throw new LoginError('请输入系统 AT，不能使用 sk- 模型 key。');
           if (!/^[1-9][0-9]{0,19}$/.test(userId)) throw new LoginError('请输入正整数用户 ID。');
           if (tokenId && !/^[A-Za-z0-9_-]{1,128}$/.test(tokenId)) throw new LoginError('令牌 ID 格式不正确。');
+          const providerId = derivedProviderId(siteUrl, userId, await addSiteIds(paths));
           const conflict = await addSiteConflict(paths, providerId);
           if (conflict) throw new LoginError(conflict);
           const cfg = await readJson(paths.accounts, { accounts: [] });
@@ -1314,7 +1341,7 @@ async function server(input, options = {}, slot = 0) {
       },
     };
     return {
-      config: async cfg => { cfg.provider ??= {}; cfg.provider[ADD_SITE_ID] = { name: 'NewAPI 站点账号', website: '', npm: '@ai-sdk/openai-compatible', api: '', models: {} }; },
+      config: async cfg => { cfg.provider ??= {}; cfg.provider[ADD_SITE_ID] = { name: 'NewAPI', website: '', npm: '@ai-sdk/openai-compatible', api: '', models: {}, billing: 'payg' }; },
       auth: { provider: ADD_SITE_ID, icon: NEWAPI_ICON, single: true, methods: [addMethod] },
       provider: { id: ADD_SITE_ID, models: async () => ({}) },
     };
@@ -1340,7 +1367,7 @@ async function server(input, options = {}, slot = 0) {
     config: async cfg => {
       cfg.provider ??= {};
       cfg.provider[providerId] = { ...cfg.provider[providerId], name: siteLabel(site), website: siteBase(site),
-        npm: '@ai-sdk/openai-compatible', api: '', models: {} };
+        npm: '@ai-sdk/openai-compatible', api: '', models: {}, billing: cfg.provider[providerId]?.billing || 'payg' };
     },
     auth: {
       provider: providerId,

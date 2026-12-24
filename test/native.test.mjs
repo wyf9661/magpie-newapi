@@ -77,7 +77,7 @@ test('19-site manifest has no credentials; import and repeat preserve files, ide
   const { paths, directory, hooks, cfg, store } = await setup(t);
   const slot = await plugin.server({ directory, project: { id: 'magpie' } }, {}, 19);
   assert.equal(slot.auth.provider, 'newapi-add');
-  assert.equal(slot.auth.methods[0].label, 'NewAPI 站点账号');
+  assert.equal(slot.auth.methods[0].label, 'NewAPI');
   assert.ok(slot.auth.methods[0].prompts.some(p => p.key === 'accessToken' && p.type === 'password'));
   const snapshot = async () => Promise.all([paths.accounts, paths.providers, paths.state, paths.history, join(paths.claims, 'existing')].map(f => readFile(f, 'utf8')));
   const before = await snapshot();

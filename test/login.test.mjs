@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, privateDecrypt } from 'node:crypto';
+import { createHash, generateKeyPairSync, privateDecrypt } from 'node:crypto';
 import { mkdtemp, rm, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -56,22 +56,30 @@ async function setup(t, saved = {}) {
 }
 
 
-test('manual add slot exposes validated NewAPI site fields and rejects provider conflicts', async t => {
+test('manual add slot exposes validated NewAPI site fields and avoids ID collisions', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'newapi-add-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; return rm(directory, { recursive: true, force: true }); });
   const paths = io.pathsOf(directory);
   await io.writeJsonAtomic(paths.accounts, { accounts: [{ providerId: 'site-a', name: 'A', siteUrl: 'https://a.example', userId: '42', accessToken: 'nap_management-fixture' }] });
-  await io.writeJsonAtomic(paths.providers, { providers: [], groups: [{ id: 'taken', members: [] }] });
+  const first = `newapi-b-example-${createHash('sha256').update('https://b.example\n43\n0').digest('hex').slice(0, 8)}`;
+  const second = `newapi-b-example-${createHash('sha256').update('https://b.example\n43\n1').digest('hex').slice(0, 8)}`;
+  await io.writeJsonAtomic(paths.providers, { providers: [], groups: [{ id: first, members: [] }] });
+  globalThis.fetch = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/user/self') return Response.json({ success: true, data: { id: 43, quota: 500000 } });
+    if (path === '/api/token/') return Response.json({ success: true, data: [{ id: 5, user_id: 43, status: 1 }] });
+    if (path === '/api/token/5/key') return Response.json({ success: true, data: { key: 'fixture_model_key_1234' } });
+    throw new Error(`unexpected endpoint ${path}`);
+  };
   const { auth } = await plugin.server({ directory }, {}, 1);
   assert.equal(auth.provider, 'newapi-add');
-  assert.deepEqual(auth.methods[0].prompts.map(p => p.key), ['providerId', 'name', 'siteUrl', 'accessToken', 'userId', 'tokenId']);
-  assert.equal((await auth.methods[0].ask({})).key, 'providerId');
-  const idPrompt = auth.methods[0].prompts.find(p => p.key === 'providerId');
-  for (const length of [64, 65, 128]) assert.equal(idPrompt.validate('a'.repeat(length)), undefined);
-  assert.notEqual(idPrompt.validate('a'.repeat(129)), undefined);
-  const result = await auth.methods[0].authorize({ providerId: 'taken', name: 'Conflict', siteUrl: 'https://b.example', accessToken: 'nap_management-fixture', userId: '43' });
-  assert.equal(result.type, 'failed');
-  assert.match(result.error, /供应商|路由组/);
+  assert.equal(auth.methods[0].label, 'NewAPI');
+  assert.deepEqual(auth.methods[0].prompts.map(p => p.key), ['name', 'siteUrl', 'accessToken', 'userId', 'tokenId']);
+  assert.equal((await auth.methods[0].ask({})).key, 'name');
+  const result = await auth.methods[0].authorize({ name: 'Conflict', siteUrl: 'https://b.example', accessToken: 'nap_management-fixture', userId: '43' });
+  assert.equal(result.type, 'success');
+  assert.equal(result.provider, second);
 });
 
 
@@ -97,24 +105,33 @@ test('manual add success persists a native site and exposes the real provider af
   };
   t.after(() => { globalThis.fetch = originalFetch; });
   const add = await plugin.server({ directory }, {}, 19);
+  const derived = `newapi-community-example-${createHash('sha256').update('https://community.example\n42\n0').digest('hex').slice(0, 8)}`;
   const result = await add.auth.methods[0].authorize({
-    providerId: 'community', name: 'Community', siteUrl: 'https://community.example',
+    name: 'Community', siteUrl: 'https://community.example',
     accessToken: 'nap_new_site_management', userId: '42', tokenId: '5',
   });
   assert.equal(result.type, 'success');
-  assert.equal(result.provider, 'community');
-  assert.equal(result.metadata.providerId, 'community');
+  assert.equal(result.provider, derived);
+  assert.equal(result.metadata.providerId, derived);
   assert.equal(result.metadata.tokenId, '5');
   assert.equal(result.metadata.modelKey, 'sk-fixture_model_key_1234');
   const saved = await io.readJson(paths.accounts);
   assert.equal(saved.accounts.length, 20);
-  assert.equal(saved.accounts.find(site => site.providerId === 'community').nativeProvider, true);
+  assert.equal(saved.accounts.find(site => site.providerId === derived).nativeProvider, true);
   const providers = [];
   for (let slot = 0; slot < 100; slot++) {
     const hooks = await plugin.server({ directory }, {}, slot);
-    if (hooks.auth?.provider) providers.push(hooks.auth.provider);
+    if (hooks.auth?.provider) {
+      providers.push(hooks.auth.provider);
+      if (hooks.auth.provider === derived) {
+        const cfg = { provider: {} };
+        await hooks.config(cfg);
+        assert.equal(cfg.provider[derived].billing, 'payg');
+        assert.equal(cfg.provider[derived].name, 'Community · community.example');
+      }
+    }
   }
-  assert.ok(providers.includes('community'));
+  assert.ok(providers.includes(derived));
 });
 test('password and AT login methods use the same site identity; only selected existing key and AT persist', async t => {
   const { auth, login, calls, directory, store, site } = await setup(t);
