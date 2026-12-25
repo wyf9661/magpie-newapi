@@ -2,7 +2,8 @@
 // ledger and claims stay in newapi-checkin/; upgrades never replace providers.
 // Never log upstream response bodies, credentials or raw network exceptions.
 
-import { mkdir, readFile, writeFile, rename, unlink, stat, open, rmdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rename, unlink, stat } from "node:fs/promises";
+import { acquireLease, releaseLease } from "./lease.mjs";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -1078,51 +1079,6 @@ async function pollAccountCheckinsLocked(paths) {
   } finally {
     accountCheckinRunning = false;
   }
-}
-
-async function acquireLease(paths) {
-  await mkdir(paths.base, { recursive: true, mode: 0o700 });
-  const dir = join(paths.base, "scheduler.lock.d");
-  const owner = join(dir, "owner.json");
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const token = randomUUID();
-    try {
-      await mkdir(dir, { mode: 0o700 });
-      await writeFile(owner, JSON.stringify({ pid: process.pid, token }), { mode: 0o600 });
-      return { close: async () => {}, dir, owner, token };
-    } catch (e) {
-      if (e.code !== "EEXIST") throw e;
-      let lock;
-      try { lock = JSON.parse(await readFile(owner, "utf8")); } catch { continue; }
-      try { process.kill(lock.pid, 0); return null; }
-      catch (err) { if (err.code !== "ESRCH") return null; }
-      // Reclaim by atomic rename. Never unlink the pathname after observing a
-      // stale PID: another process may have acquired a new lock in between.
-      const stale = `${dir}.stale-${randomUUID()}`;
-      try {
-        await rename(dir, stale);
-        await unlink(join(stale, "owner.json")).catch(() => {});
-        await rmdir(stale).catch(() => {});
-      } catch (err) {
-        if (err.code !== "ENOENT") return null;
-      }
-    }
-  }
-  return null;
-}
-
-async function releaseLease(lease) {
-  if (!lease) return;
-  try {
-    const lock = JSON.parse(await readFile(lease.owner, "utf8"));
-    if (lock.token === lease.token) {
-      const released = `${lease.dir}.released-${randomUUID()}`;
-      await rename(lease.dir, released);
-      await unlink(join(released, "owner.json"));
-      await rmdir(released);
-    }
-  } catch { /* already reclaimed or removed */ }
-  await lease.close().catch(() => {});
 }
 
 async function withSchedulerLease(paths, operation) {

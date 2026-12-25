@@ -16,6 +16,7 @@
     "index.mjs",
     "site-plugins.mjs",
     "core.mjs",
+    "lease.mjs",
     "accounts.mjs",
     "login.mjs",
     "bindings.mjs",
