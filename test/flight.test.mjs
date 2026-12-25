@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as turn } from 'node:timers/promises';
+import { createBindings } from '../bindings.mjs';
 import { createRouting } from '../routing.mjs';
 
 function fixture(t) {
@@ -108,4 +109,50 @@ test('distinct immutable login snapshots cannot publish after a new binding wins
   calls[0].finish('old');
   assert.deepEqual(Object.keys(await replacement), ['new']);
   assert.deepEqual(await old, []);
+});
+
+test('a slow old resolver cannot displace a newer catalog or abort its transport', async t => {
+  const { calls, auth } = fixture(t);
+  const blocked = Promise.withResolvers();
+  const routing = createRouting({ resolve: async a => {
+    if (a === auth) await blocked.promise;
+    return a;
+  } }, null, 'a');
+  const changed = { ...auth, key: 'new-fixture-key' };
+  const old = routing.models({}, { auth });
+  const fresh = routing.models({}, { auth: changed });
+  await turn();
+  blocked.resolve();
+  await turn();
+  for (const call of calls) call.finish('fresh');
+  assert.deepEqual(await old, {});
+  assert.deepEqual(Object.keys(await fresh), ['fresh']);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].signal.aborted, false);
+});
+
+test('a stale reference resolution cannot cancel discovery on the replacement proxy', async () => {
+  const make = proxy => ({ uid: 'a', metadata: { reference: true }, enabled: true, routable: false,
+    site: { providerId: 'a', userId: '42', proxy, accessToken: 'fixture-management' } });
+  const old = make('old'), next = make('new');
+  const gate = Promise.withResolvers(), response = Promise.withResolvers();
+  const lookups = [];
+  const bindings = createBindings({ resolve: async a => {
+    if (a === old) await gate.promise;
+    return a;
+  } }, {
+    oldProvider: async () => null,
+    fetchBalance: async site => { lookups.push(site.proxy); await response.promise; return { id: 42 }; },
+    listTokens: async () => [{ status: 1, id: 8, user_id: 42 }],
+    readTokenKey: async () => 'fixture-model-key',
+  });
+  const resolve = a => bindings.resolve(a, { discover: true }).then(r => r.routable, () => false);
+  const stale = resolve(old), current = resolve(next);
+  await turn();
+  gate.resolve();
+  await turn();
+  response.resolve();
+  assert.equal(await current, true);
+  assert.equal(await stale, false);
+  assert.deepEqual(lookups, ['new']);
 });

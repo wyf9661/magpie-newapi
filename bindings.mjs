@@ -8,6 +8,7 @@ import { syncExisting } from './login.mjs';
 // Keep an imported key in memory only, scoped to this login and configuration.
 export function createBindings(store, io) {
   const known = new Map();
+  let generation = 0, sequence = 0;
   const unchanged = (a, b) => a && a.site.accessToken === b.site.accessToken &&
     a.site.providerId === b.site.providerId && a.site.tokenId === b.site.tokenId &&
     a.site.apiKey === b.site.apiKey && a.site.proxy === b.site.proxy;
@@ -26,15 +27,21 @@ export function createBindings(store, io) {
 
   async function resolve(auth, { discover = false, refresh = false, signal } = {}) {
     signal?.throwIfAborted();
+    const epoch = generation, order = ++sequence;
     const context = await store.resolve(auth);
     signal?.throwIfAborted();
     const { site, uid } = context;
-    if (!auth.metadata.reference || !context.enabled || site.routeEnabled === false) {
+    const active = auth.metadata.reference && context.enabled && site.routeEnabled !== false;
+    const current = known.get(uid);
+    if (generation !== epoch || (current?.order > order && (!active || !unchanged(current, context)))) {
+      throw new Error('binding superseded');
+    }
+    if (!active) {
       known.get(uid)?.pending?.cancel();
       known.delete(uid);
       return context;
     }
-    let entry = known.get(uid);
+    let entry = current;
     if (!unchanged(entry, context)) {
       entry?.pending?.cancel();
       known.delete(uid);
@@ -42,7 +49,7 @@ export function createBindings(store, io) {
     }
     if (discover && !entry?.pending && (!entry || refresh || Date.now() >= entry.until)) {
       const previous = entry?.tokenId;
-      entry = { site, tokenId: previous, until: 0 };
+      entry = { site, tokenId: previous, until: 0, order };
       known.set(uid, entry);
       entry.pending = flight(15_000, async shared => {
         const result = await lookup(site, shared).catch(() => null);
@@ -59,12 +66,14 @@ export function createBindings(store, io) {
         delete entry.pending;
       }, () => { if (known.get(uid) === entry) known.delete(uid); });
     }
+    if (entry) entry.order = Math.max(order, entry.order);
     if (entry?.pending) await entry.pending.wait(signal);
     signal?.throwIfAborted();
     if (!entry?.key || entry !== known.get(uid) || Date.now() >= entry.until) return context;
     return { ...context, key: entry.key, routable: true };
   }
   function invalidate() {
+    generation++;
     for (const entry of known.values()) entry.pending?.cancel();
     known.clear();
   }

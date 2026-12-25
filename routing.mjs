@@ -14,6 +14,7 @@ function fingerprint(context) {
     context.uid, context.site.providerId, context.site.siteUrl, context.site.userId,
     context.site.accessToken, context.site.apiKey, context.site.proxy ?? '',
     context.site.tokenId, context.tokenId, context.key, context.reference === true,
+    context.site.tempQuota, context.site.tempQuotaMinUsd, context.site.quotaPerUsd,
   ])).digest('hex');
 }
 
@@ -37,6 +38,8 @@ export function catalog(rows, context, providerId) {
 export function createRouting(store, temporary, providerId) {
   const cache = new Map();
   let generation = 0;
+  let sequence = 0;
+  let latestRead = 0;
   function invalidate() {
     generation++;
     for (const entry of cache.values()) entry.request?.cancel();
@@ -59,14 +62,19 @@ export function createRouting(store, temporary, providerId) {
     return q?.available > 0 && q.available >= threshold && Date.parse(q.expiresAt) > Date.now();
   }
 
-  async function directory(context, auth, signal, epoch, force = false) {
+  async function directory(context, auth, signal, epoch, order, force = false) {
     signal?.throwIfAborted();
     if (epoch !== generation || !await eligible(context, signal)) return null;
     signal?.throwIfAborted();
     if (epoch !== generation) return null;
     const binding = fingerprint(context);
     const previous = current(context);
-    if (!force && previous && Date.now() < previous.until) return previous.models;
+    // File reads and quota requests can finish out of order. Older callers
+    // may join their own binding, never evict or republish over a newer one.
+    const superseded = order < latestRead;
+    if (!previous && superseded) return null;
+    latestRead = Math.max(latestRead, order);
+    if (previous && (!force || superseded) && Date.now() < previous.until) return previous.models;
     if (previous?.request) return previous.request.wait(signal);
     cache.get(context.uid)?.request?.cancel();
     const entry = { binding, until: 0 };
@@ -100,12 +108,12 @@ export function createRouting(store, temporary, providerId) {
       invalidate();
       return {};
     }
-    const epoch = generation;
+    const epoch = generation, order = ++sequence;
     try {
       const short = AbortSignal.timeout(15_000);
       const budget = signal ? AbortSignal.any([signal, short]) : short;
       const context = await store.resolve(auth, { discover: true, refresh, signal: budget });
-      const list = await directory(context, auth, budget, epoch, refresh === true);
+      const list = await directory(context, auth, budget, epoch, order, refresh === true);
       return list && epoch === generation && !budget.aborted && current(context)?.models === list
         ? Object.fromEntries(list) : {};
     } catch {
@@ -129,15 +137,17 @@ export function createRouting(store, temporary, providerId) {
       const endpoint = target.href.slice(baseURL.length);
       if (init.method !== 'POST' || !target.href.startsWith(baseURL) || !ENDPOINTS.has(endpoint) ||
           typeof body?.model !== 'string') throw unavailable();
+      const order = ++sequence;
       const auth = await getAuth();
       const context = await store.resolve(auth, { discover: true, signal: init.signal });
       if (!context.routable || context.uid !== original.uid || baseOf(context) !== baseURL ||
           !original.routable || context.key !== original.key) throw unavailable();
-      const list = await directory(context, auth, init.signal, epoch);
-      if (!list?.has(body.model)) throw unavailable();
-      const latest = await store.resolve(await getAuth());
+      const list = await directory(context, auth, init.signal, epoch, order);
+      if (!list?.has(body.model) || !await eligible(context, init.signal)) throw unavailable();
+      // Quota I/O can outlive logout; resolve again after the last remote read.
+      const latest = await store.resolve(await getAuth(), { signal: init.signal });
       if (!latest.routable || latest.uid !== context.uid || fingerprint(latest) !== fingerprint(context) ||
-          !await eligible(latest, init.signal) || epoch !== generation || current(latest)?.models !== list) throw unavailable();
+          epoch !== generation || current(latest)?.models !== list) throw unavailable();
       init.signal?.throwIfAborted();
       const incoming = new Headers(init.headers);
       const headers = new Headers({ 'Content-Type': 'application/json', Authorization: `Bearer ${latest.key}` });

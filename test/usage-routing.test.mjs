@@ -378,3 +378,35 @@ test('a legacy numeric account retains its original user ID and schedule fields'
   assert.equal(state?.accounts?.a?.checkin?.scheduledTime, '00:00');
   assert.equal(calls.find(c => c.method === 'POST').headers.get('New-Api-User'), '0042');
 });
+
+test('a logout during the last temporary-quota read prevents dispatch', async t => {
+  const siteA = { ...site('a'), tempQuota: true };
+  const auth = signed(siteA);
+  const { loader, mocks, paths, calls } = await setup(t, [siteA], { a: auth });
+  let reads = 0;
+  mocks['/api/user/checkin'] = async () => {
+    if (++reads === 2) await io.writeJsonAtomic(paths.auth, {});
+    return ok({ grants: { available: 500000, records: [{ available: 500000, expires_at: expires }] } });
+  };
+  await assert.rejects(dispatch(await loader(auth), 'common'));
+  assert.equal(reads, 2);
+  assert.equal(calls.filter(c => c.method === 'POST').length, 0);
+});
+
+test('successful inference streams keep the original response, body and backpressure', async t => {
+  const { loader, mocks } = await setup(t);
+  let pulls = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      pulls++;
+      controller.enqueue(new TextEncoder().encode('data: chunk\n\n'));
+      controller.close();
+    },
+  }, { highWaterMark: 0 });
+  const response = new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+  mocks['/v1/chat/completions'] = () => response;
+  const result = await dispatch(await loader(signed(site('a'))), 'common');
+  assert.equal(result, response);
+  assert.equal(pulls, 0);
+  assert.equal(await result.text(), 'data: chunk\n\n');
+});
