@@ -163,3 +163,15 @@ export function noticeKey(content) {
 // Third-party challenge pages are untrusted executable code. We deliberately
 // do not evaluate them in-process; return empty and let the caller report it.
 export function solveWafChallenge() { return ''; }
+
+// 所有出站请求共用一套超时语义：外部 signal 与固定超时合并。
+export const HTTP_TIMEOUT_MS = 30000;
+
+export function timeoutSignal(signal, timeoutMs = HTTP_TIMEOUT_MS) {
+  return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+}
+
+// 表单体（application/x-www-form-urlencoded），与浏览器提交的编码一致。
+export function formBody(params) {
+  return Object.entries(params).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+}

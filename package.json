@@ -21,6 +21,7 @@
     "bindings.mjs",
     "routing.mjs",
     "usage.mjs",
+    "quest.mjs",
     "presentation.mjs",
     "hub.mjs",
     "manager.mjs",
