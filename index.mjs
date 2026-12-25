@@ -473,7 +473,7 @@ function questLoginWall(html) {
   return /(?:^|\s)id\s*=\s*(?:"site-login"|'site-login'|site-login)(?=[\s>]|$)/i.test(String(html ?? ''));
 }
 
-async function questCheckin(account, solver, today, opts = {}) {
+async function questCheckinOnce(account, solver, today, opts = {}) {
   const base = checkinBase(account);
   const pageUrl = base + QUEST_PAGE;
   const origin = new URL(base).origin;
@@ -532,6 +532,115 @@ async function questCheckin(account, solver, today, opts = {}) {
     return outcomeOf('error', 'shape', '签到已提交，但没有看到确认结果，请到站点核对');
   }
   return outcomeOf('error', 'shape', `签到提交后确认页返回 http ${after.status}，请到站点核对`);
+}
+
+// ---------------------------------------------------------------------------
+// quest 会话续期：cookie 过期（登录墙/401/跳转）时，用账号密码重新登录站点，
+// 再用面板 access_token 换一张新的 quest cookie，写回 accounts.json 后重试一次。
+// 密码只发给签到站同源的 /api/user/login；Turnstile 复用 solver。
+// ---------------------------------------------------------------------------
+function questCanRelogin(account) {
+  return typeof account.checkinUsername === 'string' && account.checkinUsername.trim() !== ''
+    && typeof account.checkinPassword === 'string' && account.checkinPassword.trim() !== '';
+}
+
+async function questRelogin(account, solver, opts = {}) {
+  if (!questCanRelogin(account)) return null;
+  const base = checkinBase(account);
+  const origin = new URL(base).origin;
+  let sitekey = null;
+  try { sitekey = await sitekeyOf(account, opts.signal); } catch { sitekey = null; }
+  let token = '';
+  if (sitekey) {
+    if (!solver?.enabled || !solver.baseUrl) return null;
+    token = await solveTurnstile(solver, `${base}/`, sitekey, opts.signal);
+    if (!token) return null;
+  }
+  let login;
+  try {
+    login = await httpJson(`${base}/api/user/login${token ? `?turnstile=${encodeURIComponent(token)}` : ''}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin, Referer: `${origin}/sign-in` },
+      body: { username: account.checkinUsername.trim(), password: account.checkinPassword },
+      signal: opts.signal,
+      ...(account.proxy ? { proxy: account.proxy } : {}),
+    });
+  } catch { return null; }
+  if (login.status < 200 || login.status >= 300 || login.data?.success !== true) return null;
+  const access = login.data?.data?.access_token;
+  if (typeof access !== 'string' || !access) return null;
+  let res;
+  try {
+    res = await fetch(`${base}/quest/site-login`, {
+      method: 'POST',
+      headers: { 'User-Agent': UA, 'Content-Type': 'application/x-www-form-urlencoded', Origin: origin, Referer: `${base}/quest/` },
+      body: `token=${encodeURIComponent(access)}`,
+      redirect: 'manual',
+      signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(HTTP_TIMEOUT_MS)]) : AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      ...(account.proxy ? { proxy: account.proxy } : {}),
+    });
+  } catch { return null; }
+  if (res.status < 200 || res.status >= 400) return null;
+  const lines = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('set-cookie') ?? ''];
+  const candidates = lines.flatMap(line => String(line).split(/,(?=[^;,=\s]+=)/))
+    .map(raw => {
+      const [pairPart, ...attrs] = String(raw).split(';');
+      const pair = pairPart.trim();
+      if (!pair.startsWith('quest=') || pair === 'quest=') return null;
+      const lower = attrs.map(a => a.trim().toLowerCase());
+      if (lower.some(a => a.startsWith('max-age=') && Number(a.slice(8)) <= 0)) return null;
+      const exp = lower.find(a => a.startsWith('expires='));
+      if (exp) {
+        const t = Date.parse(exp.slice(8));
+        if (Number.isFinite(t) && t <= Date.now()) return null;
+      }
+      const prefer = lower.some(a => a === 'path=/quest' || a === 'path=/quest/') ? 0 : 1;
+      return { pair, prefer };
+    }).filter(Boolean).sort((a, b) => a.prefer - b.prefer);
+  if (!candidates.length) return null;
+  const cookie = `${candidates[0].pair}; new_api_has_session=1`;
+  return /^[\u0020-\u007e]{1,4096}$/.test(cookie) ? cookie : null;
+}
+
+// Callers already hold the scheduler lease (same lock as hub.mutate), so this
+// read-modify-write of accounts.json cannot race another configuration update.
+async function saveQuestCookie(paths, providerId, cookie) {
+  try {
+    const cfg = await readJson(paths?.accounts ?? '', null);
+    const site = cfg?.accounts?.find(a => a?.providerId === providerId);
+    if (!site || site.checkinFormat !== 'quest') return false;
+    site.checkinCookie = cookie;
+    validateConfig(cfg);
+    await writeJsonAtomic(paths.accounts, cfg);
+    return true;
+  } catch { return false; }
+}
+
+async function questCheckin(account, solver, today, opts = {}) {
+  const hasCookie = typeof account.checkinCookie === 'string' && account.checkinCookie.trim() !== '';
+  if (opts.readOnly) {
+    if (!hasCookie) return outcomeOf('error', 'login', '签到会话缺失，需要更新 check-in cookie');
+    return questCheckinOnce(account, solver, today, opts);
+  }
+  const persist = async (cookie) => {
+    if (!opts.paths) return;
+    const saved = await saveQuestCookie(opts.paths, account.providerId, cookie);
+    if (!saved) log(`${account.name ?? account.providerId}: 新的 quest cookie 未写回 accounts.json`);
+  };
+  let current = account;
+  if (!hasCookie && questCanRelogin(account)) {
+    const cookie = await questRelogin(account, solver, opts);
+    if (!cookie) return outcomeOf('error', 'login', '签到会话缺失，自动登录未成功，请到站点手动签到');
+    await persist(cookie);
+    // A freshly issued session must not trigger a second login in the same run.
+    return questCheckinOnce({ ...account, checkinCookie: cookie }, solver, today, opts);
+  }
+  const outcome = await questCheckinOnce(current, solver, today, opts);
+  if (outcome.code !== 'login' || !questCanRelogin(current)) return outcome;
+  const cookie = await questRelogin(current, solver, opts);
+  if (!cookie) return outcome;
+  await persist(cookie);
+  return questCheckinOnce({ ...current, checkinCookie: cookie }, solver, today, opts);
 }
 
 async function checkin(account, solver, today, opts = {}) {
@@ -1052,7 +1161,7 @@ async function manualCheckin(paths, providerId, native) {
       const balance = await fetchBalance(account);
       if (String(balance.id) !== String(account.userId)) return outcomeOf('error', 'login', '账号身份不符');
     }
-    const outcome = await checkin(account, cfg.solver, today);
+    const outcome = await checkin(account, cfg.solver, today, { paths });
     const at = new Date().toISOString();
     if (native) bumpAttempts(state, providerId, today);
     const entry = { ...state.accounts[providerId], name: account.name, providerId };
@@ -1158,7 +1267,7 @@ async function runOnceLocked(paths, reason) {
         || existsSync(claimPath(paths, account.providerId, today));
 
       if (!manualOnly(account) && !deferred && !doneToday && attemptsToday(state, account.providerId, today) < MAX_CHECKIN_ATTEMPTS) {
-        try { entry.checkin = await checkin(account, cfg.solver, today); }
+        try { entry.checkin = await checkin(account, cfg.solver, today, { paths }); }
         catch (e) { entry.checkin = outcomeOf("error", "network", e.message); }
         entry.checkin.at = new Date().toISOString();
         bumpAttempts(state, account.providerId, today);
@@ -1222,7 +1331,7 @@ async function pollAccountCheckinsLocked(paths) {
       if (prevState?.checkinAttempts?.date === today && DEFINITIVE.has(prevState.checkin?.outcome)) continue;
       if (attemptsToday(state, account.providerId, today) >= MAX_CHECKIN_ATTEMPTS) continue;
 
-      const result = await checkin(account, cfg.solver, today)
+      const result = await checkin(account, cfg.solver, today, { paths })
         .catch((e) => outcomeOf("error", "network", e.message));
 
       state = (await readJson(paths.state, null)) ?? { accounts: {} };

@@ -72,6 +72,52 @@ test('quest format and its check-in cookie are editable without echoing the cook
   await assert.rejects(() => hub.update('sample', { checkinCookie: 'quest_session=abc' }, switched.revision), /requires the quest/);
 });
 
+test('quest login credentials are editable, hidden and dropped when leaving the quest format', async t => {
+  const { paths, hub } = await fixture(t);
+  const listed = await hub.list();
+  assert.equal(listed.sites[0].checkinLoginConfigured, false);
+  const updated = await hub.update('sample', {
+    checkinFormat: 'quest', checkinCookie: 'quest_session=abc',
+    checkinUsername: 'wyf9661', checkinPassword: 'pw-12345',
+  }, listed.revision);
+  assert.equal(updated.sites[0].checkinLoginConfigured, true);
+  assert.ok(!JSON.stringify(updated).includes('pw-12345'));
+  const saved = (await api.readJson(paths.accounts)).accounts[0];
+  assert.equal(saved.checkinUsername, 'wyf9661');
+  assert.equal(saved.checkinPassword, 'pw-12345');
+  await assert.rejects(() => hub.update('sample', { checkinUsername: '' }, updated.revision), /must be set together/);
+  const cleared = await hub.update('sample', { checkinUsername: '', checkinPassword: '' }, updated.revision);
+  assert.equal(cleared.sites[0].checkinLoginConfigured, false);
+  const restored = await hub.update('sample', { checkinUsername: 'wyf9661', checkinPassword: 'pw-12345' }, cleared.revision);
+  const switched = await hub.update('sample', { checkinFormat: 'standard' }, restored.revision);
+  assert.equal(switched.sites[0].checkinLoginConfigured, false);
+  const switchedSaved = (await api.readJson(paths.accounts)).accounts[0];
+  assert.equal(Object.hasOwn(switchedSaved, 'checkinUsername'), false);
+  assert.equal(Object.hasOwn(switchedSaved, 'checkinPassword'), false);
+});
+
+test('changing checkinSite drops the stored quest login credentials', async t => {
+  const { paths, hub } = await fixture(t);
+  let listed = await hub.list();
+  const withCreds = await hub.update('sample', {
+    checkinFormat: 'quest', checkinCookie: 'quest_session=abc',
+    checkinUsername: 'wyf9661', checkinPassword: 'pw-12345',
+  }, listed.revision);
+  const moved = await hub.update('sample', { checkinSite: 'https://checkin.example' }, withCreds.revision);
+  assert.equal(moved.sites[0].checkinLoginConfigured, false);
+  const saved = (await api.readJson(paths.accounts)).accounts[0];
+  assert.equal(saved.checkinSite, 'https://checkin.example');
+  assert.equal(Object.hasOwn(saved, 'checkinUsername'), false);
+  assert.equal(Object.hasOwn(saved, 'checkinPassword'), false);
+  // Re-stating the same checkinSite keeps the credentials.
+  const again = await hub.update('sample', {
+    checkinFormat: 'quest', checkinCookie: 'quest_session=abc',
+    checkinUsername: 'wyf9661', checkinPassword: 'pw-12345',
+  }, moved.revision);
+  const same = await hub.update('sample', { checkinSite: 'https://checkin.example' }, again.revision);
+  assert.equal(same.sites[0].checkinLoginConfigured, true);
+});
+
 test('site add accepts a validated checkinSite override', async t => {
   const { paths, hub } = await fixture(t, { accounts: [] });
   const added = await hub.add({ ...sample, checkinSite: 'https://checkin.example/' });

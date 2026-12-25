@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { __test as api } from '../index.mjs';
 
 const quest = {
@@ -306,4 +309,251 @@ test('quest format requires a printable ASCII check-in cookie', () => {
   assert.doesNotThrow(() => api.validateConfig({ accounts: [quest] }));
   assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinFormat: '' }] }), /requires the quest/);
   assert.doesNotThrow(() => api.validateConfig({ accounts: [{ ...quest, checkinFormat: 'standard', checkinCookie: undefined }] }));
+});
+
+
+const loginCreds = { checkinUsername: 'wyf9661', checkinPassword: 'pw-for-test' };
+const statusOk = { success: true, data: { turnstile_site_key: '0x4AAAAAAlogin' } };
+
+function jsonResponse(body, status = 200, headers = {}) {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
+}
+
+test('quest check-in re-logs in with the account credentials when the cookie expired', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'newapi-quest-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const paths = api.pathsOf(dir);
+  const expired = { ...quest, ...loginCreds };
+  await api.writeJsonAtomic(paths.accounts, { accounts: [expired] });
+  const calls = [];
+  let loginBody = null;
+  let siteLoginBody = null;
+  let secondCookie = null;
+  let lobbyReads = 0;
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    calls.push(`${method} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/' && method === 'GET') {
+      lobbyReads += 1;
+      const cookie = new Headers(opts.headers).get('cookie') ?? '';
+      if (cookie.includes('quest=NEW')) { secondCookie = cookie; return html(lobbyReads <= 2 ? pendingPage : signedPage); }
+      return html(loginPage);
+    }
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/status') return jsonResponse(statusOk);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/user/login' && method === 'POST') {
+      assert.equal(u.searchParams.get('turnstile'), '1.login');
+      loginBody = JSON.parse(String(opts.body));
+      return jsonResponse({ success: true, data: { access_token: 'panel-at' } });
+    }
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/site-login' && method === 'POST') {
+      siteLoginBody = String(opts.body);
+      assert.equal(new Headers(opts.headers).get('origin'), 'https://birdman.us.ci');
+      return new Response('', { status: 303, headers: { Location: '/quest/', 'Set-Cookie': 'quest=NEW; Path=/quest/; HttpOnly; Secure' } });
+    }
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/checkin' && method === 'POST') {
+      return new Response('', { status: 303, headers: { Location: '/quest/' } });
+    }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') {
+      const body = JSON.parse(String(opts.body));
+      return Response.json({ token: body.sitekey === '0x4AAAAAAlogin' ? '1.login' : '1.quest' });
+    }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return jsonResponse({ detail: 'Not Found' }, 404);
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(expired, solver, '2026-12-25', { paths });
+    assert.equal(result.outcome, 'success');
+    assert.equal(loginBody?.username, 'wyf9661');
+    assert.equal(loginBody?.['password'], 'pw-for-test');
+    assert.equal(siteLoginBody, 'token=panel-at');
+    assert.ok(secondCookie?.includes('quest=NEW'));
+    const saved = (await api.readJson(paths.accounts)).accounts[0];
+    assert.equal(saved.checkinCookie, 'quest=NEW; new_api_has_session=1');
+    assert.ok(!JSON.stringify(result).includes('pw-for-test'));
+  });
+});
+
+test('quest check-in leaves the login error alone when the credentials are rejected', async () => {
+  const creds = { ...quest, ...loginCreds };
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    calls.push(`${method} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html(loginPage);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/status') return jsonResponse(statusOk);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/user/login') return jsonResponse({ success: false, message: 'bad credentials' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.login' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return jsonResponse({ detail: 'Not Found' }, 404);
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(creds, solver, '2026-12-25');
+    assert.equal(result.outcome, 'error');
+    assert.equal(result.code, 'login');
+    assert.equal(calls.filter(c => c.endsWith('/quest/')).length, 1, 'does not retry the page after a failed login');
+  });
+});
+
+test('quest check-in never posts a login without the configured credentials', async () => {
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push(`${opts.method ?? 'GET'} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html(loginPage);
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25');
+    assert.equal(result.code, 'login');
+    assert.deepEqual(calls, ['GET birdman.us.ci/quest/']);
+  });
+});
+
+test('quest format accepts login credentials in place of a cookie and validates them', () => {
+  assert.doesNotThrow(() => api.validateConfig({ accounts: [{ ...quest, checkinCookie: undefined, ...loginCreds }] }));
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinUsername: 'only-user' }] }), /must be set together/);
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinPassword: 'only-pass' }] }), /must be set together/);
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinFormat: 'standard', checkinCookie: undefined, ...loginCreds }] }), /login credentials require the quest/);
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, ...loginCreds, checkinPassword: 'bad\nline' }] }), /invalid check-in login/);
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, ...loginCreds, checkinUsername: 7 }] }), /invalid check-in login/);
+});
+
+test('quest check-in logs in first when only login credentials are configured', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'newapi-quest-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const paths = api.pathsOf(dir);
+  const bootstrap = { ...quest, checkinCookie: undefined, ...loginCreds };
+  await api.writeJsonAtomic(paths.accounts, { accounts: [bootstrap] });
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    calls.push(`${method} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/' && method === 'GET') {
+      const cookie = new Headers(opts.headers).get('cookie') ?? '';
+      return html(cookie.includes('quest=NEW') ? signedPage : loginPage);
+    }
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/status') return jsonResponse(statusOk);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/user/login' && method === 'POST') return jsonResponse({ success: true, data: { access_token: 'panel-at' } });
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/site-login' && method === 'POST') {
+      return new Response('', { status: 303, headers: { Location: '/quest/', 'Set-Cookie': 'quest=NEW; Path=/quest/; HttpOnly; Secure' } });
+    }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.login' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return jsonResponse({ detail: 'Not Found' }, 404);
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(bootstrap, solver, '2026-12-25', { paths });
+    assert.equal(result.outcome, 'already');
+    const saved = (await api.readJson(paths.accounts)).accounts[0];
+    assert.equal(saved.checkinCookie, 'quest=NEW; new_api_has_session=1');
+    assert.ok(calls.indexOf('POST birdman.us.ci/quest/site-login') < calls.indexOf('GET birdman.us.ci/quest/'));
+  });
+});
+
+test('quest 401 re-logs in once, retries the check-in page and keeps the new cookie', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'newapi-quest-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const paths = api.pathsOf(dir);
+  const expired = { ...quest, ...loginCreds };
+  await api.writeJsonAtomic(paths.accounts, { accounts: [expired] });
+  let logins = 0;
+  let solves = 0;
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') {
+      const cookie = new Headers(opts.headers).get('cookie') ?? '';
+      return cookie.includes('quest=NEW2') ? html(signedPage) : html('', 401);
+    }
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/status') return jsonResponse(statusOk);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/user/login') { logins += 1; return jsonResponse({ success: true, data: { access_token: 'at-401' } }); }
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/site-login') {
+      return new Response('', { status: 303, headers: { Location: '/quest/', 'Set-Cookie': 'quest=NEW2; Path=/quest/; HttpOnly; Secure' } });
+    }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') { solves += 1; return Response.json({ token: '1.login' }); }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return jsonResponse({ detail: 'Not Found' }, 404);
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(expired, solver, '2026-12-25', { paths });
+    assert.equal(result.outcome, 'already');
+    assert.equal(logins, 1);
+    assert.equal(solves, 1);
+    const saved = (await api.readJson(paths.accounts)).accounts[0];
+    assert.equal(saved.checkinCookie, 'quest=NEW2; new_api_has_session=1');
+  });
+});
+
+test('quest readOnly never logs in, even with credentials and an expired cookie', async () => {
+  const creds = { ...quest, ...loginCreds };
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push(`${opts.method ?? 'GET'} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html(loginPage);
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const result = await api.checkin(creds, solver, '2026-12-25', { readOnly: true });
+    assert.equal(result.code, 'login');
+    assert.deepEqual(calls, ['GET birdman.us.ci/quest/']);
+  });
+});
+
+test('quest readOnly reports a missing cookie as login without a request', async () => {
+  const bootstrap = { ...quest, checkinCookie: undefined, ...loginCreds };
+  const calls = [];
+  await withFetch(async (url, opts = {}) => { calls.push(url); throw new Error('unexpected ' + url); }, async () => {
+    const result = await api.checkin(bootstrap, solver, '2026-12-25', { readOnly: true });
+    assert.equal(result.code, 'login');
+    assert.deepEqual(calls, []);
+  });
+});
+
+test('quest bootstrap failure logs in exactly once and never retries', async () => {
+  const bootstrap = { ...quest, checkinCookie: undefined, ...loginCreds };
+  let logins = 0;
+  let pageReads = 0;
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/status') return jsonResponse(statusOk);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/user/login') { logins += 1; return jsonResponse({ success: false, message: 'no' }); }
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') { pageReads += 1; return html(loginPage); }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.login' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return jsonResponse({ detail: 'Not Found' }, 404);
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const result = await api.checkin(bootstrap, solver, '2026-12-25');
+    assert.equal(result.code, 'login');
+    assert.equal(logins, 1);
+    assert.equal(pageReads, 0);
+  });
+});
+
+test('quest relogin rejects an empty or cleared quest cookie from site-login', async () => {
+  const creds = { ...quest, ...loginCreds };
+  const cases = [
+    { status: 200, cookie: 'quest=; Max-Age=0; Path=/quest/' },
+    { status: 500, cookie: 'quest=NEW3; Path=/quest/' },
+    { status: 303, cookie: 'quest=NEW3; Path=/quest/; Max-Age=0' },
+    { status: 303, cookie: 'quest=NEW3; Path=/quest/; Expires=Thu, 01 Jan 1970 00:00:00 GMT' },
+  ];
+  for (const c of cases) {
+    let pageReads = 0;
+    let logins = 0;
+    await withFetch(async (url, opts = {}) => {
+      const u = new URL(url);
+      if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') { pageReads += 1; return html(loginPage); }
+      if (u.host === 'birdman.us.ci' && u.pathname === '/api/status') return jsonResponse(statusOk);
+      if (u.host === 'birdman.us.ci' && u.pathname === '/api/user/login') { logins += 1; return jsonResponse({ success: true, data: { access_token: 'at-x' } }); }
+      if (u.host === 'birdman.us.ci' && u.pathname === '/quest/site-login') {
+        return new Response('', { status: c.status, headers: { 'Set-Cookie': c.cookie } });
+      }
+      if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.login' });
+      if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return jsonResponse({ detail: 'Not Found' }, 404);
+      throw new Error('unexpected ' + url);
+    }, async () => {
+      const result = await api.checkin(creds, solver, '2026-12-25');
+      assert.equal(result.code, 'login', JSON.stringify(c));
+      assert.equal(logins, 1);
+      assert.equal(pageReads, 1, 'no retry when site-login did not yield a usable cookie');
+    });
+  }
 });

@@ -73,11 +73,25 @@ export function validateConfig(cfg) {
       && (typeof cookie !== 'string' || !cookie.trim() || cookie.length > 4096 || !/^[\u0020-\u007e]+$/.test(cookie))) {
       throw new Error(`invalid check-in cookie for ${pid}`);
     }
-    if (checkinFormat === 'quest' && (typeof cookie !== 'string' || !cookie.trim())) {
+    for (const [label, value] of [['username', account.checkinUsername], ['password', account.checkinPassword]]) {
+      if (value !== undefined && value !== null && value !== ''
+        && (typeof value !== 'string' || !value.trim() || value.length > 4096 || !/^[\u0020-\u007e]+$/.test(value))) {
+        throw new Error(`invalid check-in login ${label} for ${pid}`);
+      }
+    }
+    const hasLoginUser = typeof account.checkinUsername === 'string' && account.checkinUsername.trim() !== '';
+    const hasLoginPassword = typeof account.checkinPassword === 'string' && account.checkinPassword.trim() !== '';
+    if (hasLoginUser !== hasLoginPassword) {
+      throw new Error(`check-in login username and password must be set together (${pid})`);
+    }
+    const hasLogin = hasLoginUser && hasLoginPassword;
+    if (checkinFormat === 'quest' && !(typeof cookie === 'string' && cookie.trim()) && !hasLogin) {
       throw new Error(`check-in cookie is required for the quest check-in format (${pid})`);
     }
-    if (checkinFormat !== 'quest' && cookie !== undefined && cookie !== null && cookie !== '') {
-      throw new Error(`check-in cookie requires the quest check-in format (${pid})`);
+    if (checkinFormat !== 'quest' && (hasLogin || (cookie !== undefined && cookie !== null && cookie !== ''))) {
+      throw new Error(hasLogin
+        ? `check-in login credentials require the quest check-in format (${pid})`
+        : `check-in cookie requires the quest check-in format (${pid})`);
     }
     if (typeof account.userId !== 'string' && typeof account.userId !== 'number') throw new Error(`invalid user id for ${pid}`);
     if (!USER_ID_RE.test(String(account.userId ?? ''))) throw new Error(`invalid user id for ${pid}`);
