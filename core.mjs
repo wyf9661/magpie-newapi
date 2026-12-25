@@ -64,6 +64,21 @@ export function validateConfig(cfg) {
       if (typeof account.checkinSite !== 'string') throw new Error(`invalid check-in site URL for ${pid}`);
       try { siteBase({ siteUrl: account.checkinSite }); } catch { throw new Error(`invalid check-in site URL for ${pid}`); }
     }
+    const checkinFormat = account.checkinFormat ?? 'standard';
+    if (checkinFormat !== '' && checkinFormat !== 'standard' && checkinFormat !== 'quest') {
+      throw new Error(`invalid check-in format for ${pid}`);
+    }
+    const cookie = account.checkinCookie;
+    if (cookie !== undefined && cookie !== null
+      && (typeof cookie !== 'string' || !cookie.trim() || cookie.length > 4096 || !/^[\u0020-\u007e]+$/.test(cookie))) {
+      throw new Error(`invalid check-in cookie for ${pid}`);
+    }
+    if (checkinFormat === 'quest' && (typeof cookie !== 'string' || !cookie.trim())) {
+      throw new Error(`check-in cookie is required for the quest check-in format (${pid})`);
+    }
+    if (checkinFormat !== 'quest' && cookie !== undefined && cookie !== null && cookie !== '') {
+      throw new Error(`check-in cookie requires the quest check-in format (${pid})`);
+    }
     if (typeof account.userId !== 'string' && typeof account.userId !== 'number') throw new Error(`invalid user id for ${pid}`);
     if (!USER_ID_RE.test(String(account.userId ?? ''))) throw new Error(`invalid user id for ${pid}`);
     if (typeof account.accessToken !== 'string' || !TOKEN_RE.test(account.accessToken)) throw new Error(`invalid access token for ${pid}`);

@@ -1,0 +1,309 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { __test as api } from '../index.mjs';
+
+const quest = {
+  providerId: 'birdman', name: 'Birdman', siteUrl: 'https://birdman.us.ci',
+  userId: '1059', accessToken: '{{SECRET_6a3i5qvc}}',
+  checkinFormat: 'quest', checkinCookie: 'quest_session=abc; new_api_has_session=1',
+};
+const solver = { enabled: true, baseUrl: 'http://cf-solver:3000', apiKey: 'solver-key', timeoutSeconds: 30 };
+
+const signedPage = '<html><body><div class="deck"><p>已签 $1.50 · 明天零点(北京时间)再来</p></div></body></html>';
+const pendingPage = `<html><body><div class="deck">
+<form class="js-only" method="post" action="checkin" id="checkin">
+  <input type="hidden" name="csrf" value="csrf-1">
+  <div class="cf-turnstile" data-sitekey="0x4AAAAAAquest"></div>
+  <button disabled="disabled">签到</button>
+</form>
+</div></body></html>`;
+const loginPage = `<html><body><div class="deck"><form class="js-only" method="post" action="site-login" id="site-login">
+  <input type="hidden" name="token"><button>用公益站账号登录</button></form></div></body></html>`;
+
+function html(body, status = 200, headers = {}) {
+  return new Response(body, { status, headers: { 'Content-Type': 'text/html; charset=utf-8', ...headers } });
+}
+
+function withFetch(fn, operation) {
+  const original = globalThis.fetch;
+  globalThis.fetch = fn;
+  return Promise.resolve().then(operation).finally(() => { globalThis.fetch = original; });
+}
+
+test('quest check-in reads an already-signed page without solving or posting', async () => {
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push(`${opts.method ?? 'GET'} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html(signedPage);
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25');
+    assert.equal(result.outcome, 'already');
+    assert.equal(result.rewardQuota, 750000);
+    assert.deepEqual(calls, ['GET birdman.us.ci/quest/']);
+  });
+});
+
+test('quest check-in solves Turnstile, posts the form with every hidden field, and confirms the signed page', async () => {
+  const calls = [];
+  let post = null;
+  let solverBody = null;
+  let lobbyReads = 0;
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    calls.push(`${method} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci') {
+      assert.ok(String(new Headers(opts.headers).get('cookie') ?? '').includes('quest_session=abc'),
+        'the check-in cookie is sent to the check-in site');
+      if (u.pathname === '/quest/' && method === 'GET') {
+        lobbyReads += 1;
+        return html(lobbyReads === 1 ? pendingPage : signedPage);
+      }
+      if (u.pathname === '/quest/checkin' && method === 'POST') {
+        post = { body: String(opts.body), headers: new Headers(opts.headers) };
+        return new Response('', { status: 303, headers: { Location: '/quest/' } });
+      }
+    }
+    if (u.host === 'cf-solver:3000') {
+      if (u.pathname === '/solve') { solverBody = JSON.parse(String(opts.body)); return Response.json({ token: '1.quest' }); }
+      if (u.pathname === '/createTask') return Response.json({ detail: 'Not Found' }, { status: 404 });
+    }
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25');
+    assert.equal(result.outcome, 'success');
+    assert.equal(result.rewardQuota, 750000);
+    assert.deepEqual(solverBody, { url: 'https://birdman.us.ci/quest/', sitekey: '0x4AAAAAAquest', timeout: 30 });
+    assert.equal(post?.headers.get('content-type'), 'application/x-www-form-urlencoded');
+    assert.equal(post?.headers.get('origin'), 'https://birdman.us.ci');
+    assert.equal(post?.headers.get('referer'), 'https://birdman.us.ci/quest/');
+    assert.equal(post?.body, 'csrf=csrf-1&cf-turnstile-response=1.quest');
+    assert.deepEqual(calls, [
+      'GET birdman.us.ci/quest/',
+      'POST cf-solver:3000/solve',
+      'POST birdman.us.ci/quest/checkin',
+      'GET birdman.us.ci/quest/',
+    ]);
+    assert.ok(!calls.some(c => c.includes('/api/user/checkin')), 'standard API endpoint is never touched');
+  });
+});
+
+test('quest check-in never posts when no solver is configured', async () => {
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push(`${opts.method ?? 'GET'} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html(pendingPage);
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, { enabled: false, baseUrl: 'http://cf-solver:3000' }, '2026-12-25');
+    assert.equal(result.outcome, 'captcha');
+    assert.equal(result.code, 'verify');
+    assert.deepEqual(calls, ['GET birdman.us.ci/quest/']);
+  });
+});
+
+test('quest check-in reports the login wall instead of posting', async () => {
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push(`${opts.method ?? 'GET'} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html(loginPage);
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25');
+    assert.equal(result.outcome, 'error');
+    assert.equal(result.code, 'login');
+    assert.deepEqual(calls, ['GET birdman.us.ci/quest/']);
+  });
+});
+
+test('quest check-in rejects a form action on another origin without posting', async () => {
+  const calls = [];
+  const crossPage = pendingPage.replace('action="checkin"', 'action="https://evil.example/checkin"');
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push(`${opts.method ?? 'GET'} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html(crossPage);
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25');
+    assert.equal(result.outcome, 'error');
+    assert.equal(result.code, 'shape');
+    assert.deepEqual(calls, ['GET birdman.us.ci/quest/']);
+  });
+});
+
+test('quest check-in treats a redirect to another origin as unconfirmed, not success', async () => {
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    calls.push(`${method} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/' && method === 'GET') return html(pendingPage);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/checkin' && method === 'POST') {
+      return new Response('', { status: 303, headers: { Location: 'https://evil.example/done' } });
+    }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.quest' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return Response.json({ detail: 'Not Found' }, { status: 404 });
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25');
+    assert.equal(result.outcome, 'error');
+    assert.equal(result.code, 'shape');
+    assert.ok(!calls.some(c => c.includes('evil.example')));
+  });
+});
+
+test('quest check-in does not claim success from a redirect page without the signed marker', async () => {
+  let lobbyReads = 0;
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    calls.push(`${method} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/' && method === 'GET') {
+      lobbyReads += 1;
+      return html(lobbyReads === 1 ? pendingPage : '<html><body>今天还没起飞？</body></html>');
+    }
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/checkin' && method === 'POST') {
+      return new Response('', { status: 303, headers: { Location: '/quest/' } });
+    }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.quest' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return Response.json({ detail: 'Not Found' }, { status: 404 });
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25');
+    assert.equal(result.outcome, 'error');
+    assert.equal(result.code, 'shape');
+    assert.equal(lobbyReads, 2);
+  });
+});
+
+test('quest read-only refresh reports pending without solving or posting', async () => {
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push(`${opts.method ?? 'GET'} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html(pendingPage);
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25', { readOnly: true });
+    assert.equal(result.outcome, 'pending');
+    assert.deepEqual(calls, ['GET birdman.us.ci/quest/']);
+  });
+});
+
+test('quest signed check wins over a layout login form in the same page', async () => {
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') {
+      return html(`<html><body>${signedPage}<form id="site-login"><input name="token"></form></body></html>`);
+    }
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25');
+    assert.equal(result.outcome, 'already');
+  });
+});
+
+test('quest check-in ignores decoy data-* attributes and markers in comments or attributes', async () => {
+  const decoy = `<html><body>
+<div id="site-login"></div>
+<div title="已签 明天零点" data-note="已签 明天零点"></div>
+<!-- 已签 明天零点 -->
+<form id="checkin" data-action="https://evil.example/x" action="checkin" method="post">
+  <input data-name="decoy" name="csrf" value="csrf-1">
+  <input name="empty" value="">
+  <div class="cf-turnstile" data-sitekey="0x4AAAAAAquest"></div>
+</form>
+</body></html>`;
+  let body = null;
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/' && method === 'GET') return html(decoy);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/checkin' && method === 'POST') {
+      body = String(opts.body);
+      return html(signedPage, 200);
+    }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.quest' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return Response.json({ detail: 'Not Found' }, { status: 404 });
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25');
+    assert.equal(result.outcome, 'success');
+    assert.equal(body, 'csrf=csrf-1&empty=&cf-turnstile-response=1.quest');
+  });
+});
+
+test('quest readOnly reports an unknown page as shape error, not pending', async () => {
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html('<html><body>人机验证没加载出来</body></html>');
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25', { readOnly: true });
+    assert.equal(result.outcome, 'error');
+    assert.equal(result.code, 'shape');
+  });
+});
+
+test('quest override sends the cookie only to the check-in site and never to the solver', async () => {
+  const pinned = { ...quest, checkinSite: 'https://quest.example' };
+  const seen = [];
+  let reads = 0;
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    const headers = new Headers(opts.headers ?? {});
+    seen.push({ host: u.host, path: u.pathname, method, cookie: headers.get('cookie') });
+    if (u.host === 'quest.example' && u.pathname === '/quest/' && method === 'GET') {
+      reads += 1;
+      return html(reads === 1 ? pendingPage : signedPage);
+    }
+    if (u.host === 'quest.example' && u.pathname === '/quest/checkin' && method === 'POST') {
+      return new Response('', { status: 303, headers: { Location: '/quest/' } });
+    }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.quest' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return Response.json({ detail: 'Not Found' }, { status: 404 });
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(pinned, solver, '2026-12-25');
+    assert.equal(result.outcome, 'success');
+    assert.ok(seen.every(c => c.host !== 'birdman.us.ci'));
+    for (const call of seen) {
+      if (call.host === 'cf-solver:3000') assert.equal(call.cookie, null);
+      else assert.ok(String(call.cookie).includes('quest_session=abc'));
+    }
+  });
+});
+
+test('quest check-inStatus reads the quest page instead of /api/user/checkin', async () => {
+  const calls = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push(`${opts.method ?? 'GET'} ${u.host}${u.pathname}`);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html(signedPage);
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const res = await api.checkinStatus(quest, '2026-12-25');
+    assert.equal(res.result.outcome, 'already');
+    assert.deepEqual(calls, ['GET birdman.us.ci/quest/']);
+  });
+});
+
+test('quest format requires a printable ASCII check-in cookie', () => {
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinCookie: undefined }] }), /check-in cookie/);
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinCookie: '   ' }] }), /check-in cookie/);
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinCookie: 'a\u0001b' }] }), /check-in cookie/);
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinCookie: 'x'.repeat(4097) }] }), /check-in cookie/);
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinFormat: 'form' }] }), /check-in format/);
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinFormat: 'standard' }] }), /requires the quest/);
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinFormat: undefined }] }), /requires the quest/);
+  assert.doesNotThrow(() => api.validateConfig({ accounts: [quest] }));
+  assert.throws(() => api.validateConfig({ accounts: [{ ...quest, checkinFormat: '' }] }), /requires the quest/);
+  assert.doesNotThrow(() => api.validateConfig({ accounts: [{ ...quest, checkinFormat: 'standard', checkinCookie: undefined }] }));
+});

@@ -50,6 +50,28 @@ test('site CRUD is locked, revision checked and never returns secrets', async t 
   assert.equal(Object.hasOwn((await api.readJson(paths.accounts)).accounts[0], 'checkinSite'), false);
 });
 
+test('quest format and its check-in cookie are editable without echoing the cookie', async t => {
+  const { paths, hub } = await fixture(t);
+  const listed = await hub.list();
+  assert.equal(listed.sites[0].checkinFormat, null);
+  assert.equal(listed.sites[0].checkinCookieConfigured, false);
+  const updated = await hub.update('sample', { checkinFormat: 'quest', checkinCookie: 'quest_session=abc' }, listed.revision);
+  const saved = (await api.readJson(paths.accounts)).accounts[0];
+  assert.equal(saved.checkinFormat, 'quest');
+  assert.equal(saved.checkinCookie, 'quest_session=abc');
+  assert.equal(updated.sites[0].checkinFormat, 'quest');
+  assert.equal(updated.sites[0].checkinCookieConfigured, true);
+  assert.ok(!JSON.stringify(updated).includes('quest_session=abc'));
+  await assert.rejects(() => hub.update('sample', { checkinFormat: 'form' }, updated.revision), /check-in format/);
+  const switched = await hub.update('sample', { checkinFormat: 'standard' }, updated.revision);
+  assert.equal(switched.sites[0].checkinFormat, null);
+  assert.equal(switched.sites[0].checkinCookieConfigured, false);
+  const switchedSaved = (await api.readJson(paths.accounts)).accounts[0];
+  assert.equal(Object.hasOwn(switchedSaved, 'checkinFormat'), false);
+  assert.equal(Object.hasOwn(switchedSaved, 'checkinCookie'), false);
+  await assert.rejects(() => hub.update('sample', { checkinCookie: 'quest_session=abc' }, switched.revision), /requires the quest/);
+});
+
 test('site add accepts a validated checkinSite override', async t => {
   const { paths, hub } = await fixture(t, { accounts: [] });
   const added = await hub.add({ ...sample, checkinSite: 'https://checkin.example/' });

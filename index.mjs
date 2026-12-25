@@ -316,6 +316,9 @@ function classifyFailure(status, message, data, responseText = "") {
 }
 
 async function checkinStatus(account, today, signal) {
+  if (account.checkinFormat === 'quest') {
+    return { result: await questCheckin(account, null, today, { readOnly: true, signal }) };
+  }
   const month = today.slice(0, 7);
   try {
     const response = await checkinJson(account, '/api/user/checkin?month=' + month, { headers: authHeaders(account), signal });
@@ -357,10 +360,185 @@ function statusResult(statusData, today) {
   return outcomeOf('pending', 'not-signed', '今日未签到');
 }
 
+// ---------------------------------------------------------------------------
+// 网页表单签到（checkinFormat: "quest"）：签到不在 API 上，而在同源页面的一个
+// 服务端渲染表单里。GET {checkinBase}/quest/：今日已签时页面写「已签 … 明天
+// 零点」；未签时出现 form#checkin 和 Cloudflare Turnstile 小组件，把 token
+// 填进隐藏字段 cf-turnstile-response 再 POST 就会跳回已签页面。登录会话放在
+// checkinCookie，只随签到站（checkinBase）的 quest 请求发送。
+// ---------------------------------------------------------------------------
+const QUEST_PAGE = '/quest/';
+
+function questHeaders(account) {
+  const headers = { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' };
+  headers['Cookie'] = account.checkinCookie;
+  return headers;
+}
+
+function questOrigin(account) {
+  return new URL(checkinBase(account)).origin;
+}
+
+// 每个 quest 请求都过这道检查：只允许签到站同源，且必须带着签到 cookie。
+function questUrl(account, url) {
+  if (typeof account.checkinCookie !== 'string' || !account.checkinCookie.trim()) throw new Error('missing check-in cookie');
+  const parsed = new URL(url);
+  if (parsed.origin !== questOrigin(account) || parsed.username || parsed.password) throw new Error('check-in URL outside the check-in site');
+  return parsed.toString();
+}
+
+async function questFetch(account, url, opts = {}) {
+  const target = questUrl(account, url);
+  const res = await fetch(target, {
+    method: opts.method ?? 'GET',
+    headers: { ...questHeaders(account), ...(opts.headers ?? {}) },
+    body: opts.body,
+    signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(HTTP_TIMEOUT_MS)]) : AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    redirect: 'manual',
+    ...(account.proxy ? { proxy: account.proxy } : {}),
+  });
+  const text = await res.text();
+  return { status: res.status, location: res.headers.get('Location') ?? null, text };
+}
+
+// 页面可见文字：去掉脚本/样式/模板/注释与标签，属性里的字不算。
+function questText(html) {
+  return String(html ?? '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<template[\s\S]*?<\/template>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ');
+}
+
+// 已签页面的文案：「已签 $x.x 明天零点(北京时间)再来」；两个词必须同时出现。
+function questSigned(html) {
+  const text = questText(html);
+  if (!text.includes('已签') || !text.includes('明天零点')) return null;
+  const m = text.match(/已签\s*(?:的奖励)?\s*[,，:：]?\s*\$\s*([0-9]+(?:\.[0-9]+)?)/);
+  const usd = m ? Number(m[1]) : null;
+  return { usd: Number.isFinite(usd) ? usd : null };
+}
+
+function questEntity(value) {
+  return String(value ?? '')
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#([0-9]+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&quot;/gi, '"').replace(/&apos;|&#39;/gi, "'")
+    .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&amp;/gi, '&');
+}
+
+// 标签里的属性值：双引号/单引号/不带引号都认；属性名要有空白或开头边界。
+function questAttr(tag, name) {
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, 'i');
+  const m = re.exec(String(tag ?? ''));
+  if (!m) return null;
+  return questEntity(m[1] ?? m[2] ?? m[3] ?? '');
+}
+
+// 取 form#checkin 的 action、隐藏字段与表单内的 Turnstile sitekey；表单随页面渲染，字段不写死。
+function questForm(html) {
+  const text = String(html ?? '');
+  const tagRe = /<form\b[^>]*>/gi;
+  let m;
+  while ((m = tagRe.exec(text))) {
+    const tag = m[0];
+    if (questAttr(tag, 'id') !== 'checkin') continue;
+    const rest = text.slice(m.index + tag.length);
+    const close = /<\/form\s*>/i.exec(rest);
+    const inner = close ? rest.slice(0, close.index) : rest;
+    const fields = Object.create(null);
+    const inputRe = /<input\b[^>]*>/gi;
+    let input;
+    while ((input = inputRe.exec(inner))) {
+      const name = questAttr(input[0], 'name');
+      if (!name) continue;
+      fields[name] = questAttr(input[0], 'value') ?? '';
+    }
+    const sitekey = questAttr(inner, 'data-sitekey');
+    return { action: questAttr(tag, 'action') ?? '', fields, sitekey };
+  }
+  return null;
+}
+
+// 页面金额是美元；换算成站点额度，与标准签到的 rewardQuota 同单位。
+function questReward(account, usd) {
+  return Number.isFinite(usd) ? Math.round(usd * (account.quotaPerUsd ?? 500000)) : null;
+}
+
+function questLoginWall(html) {
+  return /(?:^|\s)id\s*=\s*(?:"site-login"|'site-login'|site-login)(?=[\s>]|$)/i.test(String(html ?? ''));
+}
+
+async function questCheckin(account, solver, today, opts = {}) {
+  const base = checkinBase(account);
+  const pageUrl = base + QUEST_PAGE;
+  const origin = new URL(base).origin;
+  let page;
+  try { page = await questFetch(account, pageUrl, { signal: opts.signal }); }
+  catch { return outcomeOf('error', 'network', '签到页请求未完成，请先检查站点记录'); }
+  if (page.status === 401) return outcomeOf('error', 'login', '签到会话失效，需要更新 check-in cookie');
+  if (page.status === 403 || page.status === 429) return outcomeOf('captcha', 'verify', '签到页拒绝了访问，请到站点手动签到');
+  if (page.status >= 300 && page.status < 400) return outcomeOf('error', 'login', '签到页跳转了，登录会话可能已失效，需要更新 check-in cookie');
+  if (page.status < 200 || page.status >= 300) return outcomeOf('error', 'error', `签到页返回 http ${page.status}`);
+  const html = page.text;
+  const signedBefore = questSigned(html);
+  if (signedBefore) return outcomeOf('already', 'already', '今日已签到', questReward(account, signedBefore.usd));
+  const form = questForm(html);
+  if (!form) {
+    if (questLoginWall(html)) return outcomeOf('error', 'login', '签到页未登录，需要更新 check-in cookie');
+    return outcomeOf('error', 'shape', '签到页没有签到表单，未提交');
+  }
+  if (opts.readOnly) return outcomeOf('pending', 'not-signed', '今日未签到');
+  let actionUrl;
+  try { actionUrl = new URL(form.action.trim() || pageUrl, pageUrl).toString(); }
+  catch { return outcomeOf('error', 'shape', '签到表单地址无效，未提交'); }
+  if (new URL(actionUrl).origin !== origin) return outcomeOf('error', 'shape', '签到表单不在签到站点，未提交');
+  const sitekey = form.sitekey;
+  if (!sitekey) return outcomeOf('captcha', 'verify', '签到页没有 Turnstile sitekey，请到站点手动签到');
+  if (!solver?.enabled || !solver.baseUrl) return outcomeOf('captcha', 'verify', '站点要求 Turnstile，但未配置求解器，请到站点手动签到');
+  const token = await solveTurnstile(solver, pageUrl, sitekey, opts.signal);
+  if (!token) return outcomeOf('captcha', 'verify', 'Turnstile 求解失败，请到站点手动完成验证');
+  const fields = { ...form.fields, 'cf-turnstile-response': token };
+  const body = Object.entries(fields).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+  const postHeaders = { 'Content-Type': 'application/x-www-form-urlencoded', Origin: origin, Referer: pageUrl };
+  let res;
+  try {
+    res = await questFetch(account, actionUrl, { method: 'POST', body, headers: postHeaders, signal: opts.signal });
+  } catch { return outcomeOf('error', 'network', '签到请求未完成，请先检查站点记录'); }
+  if (res.status === 401) return outcomeOf('error', 'login', '签到提交被拒绝（未登录），需要更新 check-in cookie');
+  if (res.status === 403 || res.status === 429) return outcomeOf('captcha', 'verify', '签到页拒绝了本次提交，请到站点手动签到');
+  if (!(res.status >= 200 && res.status < 400)) return outcomeOf('error', 'error', `签到请求返回 http ${res.status}`);
+  let after = res;
+  for (let hop = 0; hop < 2 && after.status >= 300 && after.status < 400 && after.location; hop += 1) {
+    let next;
+    try { next = new URL(after.location, actionUrl).toString(); } catch { next = null; }
+    if (!next || new URL(next).origin !== origin) return outcomeOf('error', 'shape', '签到后跳到了别的站点，未确认结果');
+    const keepPost = after.status === 307 || after.status === 308;
+    try {
+      after = keepPost
+        ? await questFetch(account, next, { method: 'POST', body, headers: postHeaders, signal: opts.signal })
+        : await questFetch(account, next, { signal: opts.signal });
+    } catch { return outcomeOf('error', 'network', '签到已提交，确认页请求未完成，请到站点核对'); }
+  }
+  if (after.status >= 300 && after.status < 400) return outcomeOf('error', 'shape', `签到提交后仍在跳转（http ${after.status}），请到站点核对`);
+  if (after.status >= 200 && after.status < 300) {
+    const signedAfter = questSigned(after.text);
+    if (signedAfter) return outcomeOf('success', 'success', '签到成功', questReward(account, signedAfter.usd));
+    if (questLoginWall(after.text)) return outcomeOf('error', 'login', '签到提交后回到了登录页，需要更新 check-in cookie');
+    return outcomeOf('error', 'shape', '签到已提交，但没有看到确认结果，请到站点核对');
+  }
+  return outcomeOf('error', 'shape', `签到提交后确认页返回 http ${after.status}，请到站点核对`);
+}
+
 async function checkin(account, solver, today, opts = {}) {
   if (opts.enabled === false || opts.dryRun || account.enabled === false || manualOnly(account)) {
     return outcomeOf('error', opts.dryRun ? 'dry-run' : 'disabled', '签到已关闭');
   }
+  if (account.checkinFormat === 'quest') return questCheckin(account, solver, today, opts);
   const { result } = await checkinStatus(account, today, opts.signal);
   if (opts.readOnly || result.outcome !== 'pending') return result;
   let res;
@@ -727,7 +905,7 @@ async function pollTempQuotaLocked(paths) {
   if (tempQuotaRunning || running) return;
   const cfg = await readJson(paths.accounts, null);
   validateConfig(cfg);
-  const accounts = (cfg?.accounts ?? []).filter((a) => a.enabled !== false && a.nativeProvider !== true && !manualOnly(a) && a.tempQuota === true && a.routeEnabled === true);
+  const accounts = (cfg?.accounts ?? []).filter((a) => a.enabled !== false && a.nativeProvider !== true && !manualOnly(a) && a.tempQuota === true && a.routeEnabled === true && a.checkinFormat !== 'quest');
   if (!accounts.length || cfg.enabled === false || cfg.dryRun) return;
   tempQuotaRunning = true;
   try {
@@ -1416,6 +1594,7 @@ export const __test = {
   writeJsonAtomic, runMagpie, siteJson, fetchBalance, listTokens, readTokenKey, revealKeys, findProvider, syncKey, setProviderKey, adoptCreatedTempProvider, liveProvider, hubOf,
   fetchTempQuota,
   checkin,
+  checkinStatus,
   manualCheckin,
   refreshOne,
   pollAccountCheckins,

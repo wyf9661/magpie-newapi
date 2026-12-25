@@ -4,7 +4,7 @@ import { accountDay, assertProviderId, checkinBase, noticeKey, siteBase, validat
 import { manualOnly } from './accounts.mjs';
 import { ownedEnabledTokens, validAT } from './login.mjs';
 
-const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'checkinSite', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
+const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'checkinSite', 'checkinFormat', 'checkinCookie', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
 const SITE_FIELDS = new Set(['providerId', 'siteUrl', 'userId', ...EDITABLE]);
 const has = (o, key) => Object.hasOwn(o ?? {}, key);
 const cleanKey = key => typeof key === 'string' && /^[A-Za-z0-9_-]{8,512}$/.test(key) && !/^nap_/i.test(key) && !key.includes('*') ? (key.startsWith('sk-') ? key : `sk-${key}`) : null;
@@ -44,6 +44,18 @@ function normalizeCheckinSite(value) {
   try { return siteBase({ siteUrl: text }); } catch { throw new Error('invalid check-in site URL'); }
 }
 
+function normalizeCheckinFormat(value) {
+  if (value === undefined || value === null || value === '' || value === 'standard') return '';
+  if (value === 'quest') return 'quest';
+  throw new Error('invalid check-in format');
+}
+
+function normalizeCheckinCookie(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') throw new Error('invalid check-in cookie');
+  return value.trim();
+}
+
 function validateAddInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !SITE_FIELDS.has(k))) throw new Error('unsupported site fields');
   const providerId = assertProviderId(input.providerId);
@@ -54,9 +66,12 @@ function validateAddInput(input) {
   if (!validAT(input.accessToken)) throw new Error('accessToken must be a management AT, not a model key');
   if (!/^[1-9][0-9]{0,19}$/.test(String(input.userId ?? ''))) throw new Error('invalid user id');
   if (input.tokenId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(String(input.tokenId))) throw new Error('invalid token id');
-  const { checkinSite: rawCheckinSite, ...rest } = input;
+  const { checkinSite: rawCheckinSite, checkinFormat: rawCheckinFormat, checkinCookie: rawCheckinCookie, ...rest } = input;
   const checkinSite = normalizeCheckinSite(rawCheckinSite);
-  return { ...rest, providerId, siteUrl, userId: String(input.userId), ...(checkinSite ? { checkinSite } : {}) };
+  const checkinFormat = normalizeCheckinFormat(rawCheckinFormat);
+  const checkinCookie = normalizeCheckinCookie(rawCheckinCookie);
+  return { ...rest, providerId, siteUrl, userId: String(input.userId), ...(checkinSite ? { checkinSite } : {}),
+    ...(checkinFormat ? { checkinFormat } : {}), ...(checkinCookie ? { checkinCookie } : {}) };
 }
 
 const ROUTES = ['chat', 'responses', 'anthropic', 'gemini', 'decide', 'mediaURL', 'modelsURL'];
@@ -108,6 +123,8 @@ export function createHub(io) {
         return {
           providerId: a.providerId, name: a.name || a.providerId, siteUrl: siteBase(a), userId: String(a.userId),
           checkinSite: a.checkinSite ? checkinBase(a) : null,
+          checkinFormat: a.checkinFormat === 'quest' ? 'quest' : null,
+          checkinCookieConfigured: Boolean(a.checkinCookie),
           accessTokenConfigured: Boolean(a.accessToken), apiKeyConfigured: Boolean(a.apiKey), proxyConfigured: Boolean(a.proxy),
           enabled: a.enabled !== false, checkinEnabled: !manualOnly(a),
           routeEnabled: a.routeEnabled ?? null, noticeEnabled: a.noticeEnabled !== false,
@@ -174,9 +191,13 @@ export function createHub(io) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('invalid site patch');
     if (Object.keys(patch).some(k => ['providerId', 'siteUrl', 'userId'].includes(k))) throw new Error('rebind is not an ordinary update; add a new site id instead');
     if (Object.keys(patch).some(k => !EDITABLE.has(k))) throw new Error('unsupported site fields');
-    const { checkinSite: rawCheckinSite, ...rest } = patch;
+    const { checkinSite: rawCheckinSite, checkinFormat: rawCheckinFormat, checkinCookie: rawCheckinCookie, ...rest } = patch;
     const hasCheckinSite = Object.hasOwn(patch, 'checkinSite');
+    const hasCheckinFormat = Object.hasOwn(patch, 'checkinFormat');
+    const hasCheckinCookie = Object.hasOwn(patch, 'checkinCookie');
     const checkinSite = hasCheckinSite ? normalizeCheckinSite(rawCheckinSite) : undefined;
+    const checkinFormat = hasCheckinFormat ? normalizeCheckinFormat(rawCheckinFormat) : undefined;
+    const checkinCookie = hasCheckinCookie ? normalizeCheckinCookie(rawCheckinCookie) : undefined;
     return mutate(async cfg => {
       const site = cfg.accounts.find(a => a.providerId === id);
       if (!site) throw new Error('unknown site');
@@ -184,6 +205,15 @@ export function createHub(io) {
       if (hasCheckinSite) {
         if (checkinSite) site.checkinSite = checkinSite;
         else delete site.checkinSite;
+      }
+      if (hasCheckinFormat) {
+        if (checkinFormat) site.checkinFormat = checkinFormat;
+        else delete site.checkinFormat;
+        if (checkinFormat !== 'quest') delete site.checkinCookie;
+      }
+      if (hasCheckinCookie) {
+        if (checkinCookie) site.checkinCookie = checkinCookie;
+        else delete site.checkinCookie;
       }
     }, expectedRevision);
   }
