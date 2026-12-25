@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
-import { accountDay, assertProviderId, endpointBase, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
+import { accountDay, assertProviderId, checkinBase, endpointBase, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, validateConfig } from "./core.mjs";
 import { assertBinding, createHub, idsIn, ownPluginSpec, pluginItems, pluginItemIds } from "./hub.mjs";
 
 import { SOURCE, accountStore, sameAccount, manualOnly, siteProviderId, identity, siteAssignments, signInRecord } from "./accounts.mjs";
@@ -129,11 +129,16 @@ function isShieldChallenge(raw) {
 // Remote challenge pages are untrusted executable code. Never eval them in the
 // plugin host; preserve the response so the UI can tell the site needs attention.
 async function siteJson(account, path, opts = {}) {
-  const base = siteBase(account);
-  const response = await httpJson(base + path, { ...opts, proxy: account.proxy })
+  const { base: overrideBase, ...rest } = opts;
+  const base = overrideBase ?? siteBase(account);
+  const response = await httpJson(base + path, { ...rest, proxy: account.proxy })
     .catch(() => { throw new Error('站点请求未完成'); });
   if (response.data === null && isShieldChallenge(response.raw)) response.text = "站点要求浏览器人机验证；为安全起见插件不会执行站点返回的脚本";
   return response;
+}
+// Check-in (and its temporary-quota grants) may live on a dedicated check-in site.
+function checkinJson(account, path, opts = {}) {
+  return siteJson(account, path, { ...opts, base: checkinBase(account) });
 }
 function claimPath(paths, providerId, today) {
   return join(paths.claims, `checkin-${assertProviderId(providerId)}-${today}`);
@@ -267,7 +272,7 @@ async function solveTurnstile(solver, pageUrl, sitekey, signal) {
 
 async function sitekeyOf(account, signal) {
   try {
-    const { data } = await siteJson(account, "/api/status", { signal });
+    const { data } = await checkinJson(account, "/api/status", { signal });
     const payload = data?.data ?? data;
     return payload?.turnstile_site_key || payload?.turnstileSiteKey || payload?.turnstile_siteKey || null;
   } catch {
@@ -313,7 +318,7 @@ function classifyFailure(status, message, data, responseText = "") {
 async function checkinStatus(account, today, signal) {
   const month = today.slice(0, 7);
   try {
-    const response = await siteJson(account, '/api/user/checkin?month=' + month, { headers: authHeaders(account), signal });
+    const response = await checkinJson(account, '/api/user/checkin?month=' + month, { headers: authHeaders(account), signal });
     const { status, data } = response;
     if (status < 200 || status >= 300 || data?.success !== true) {
       return { result: classifyFailure(status, data?.message, data, response.text) };
@@ -360,7 +365,7 @@ async function checkin(account, solver, today, opts = {}) {
   if (opts.readOnly || result.outcome !== 'pending') return result;
   let res;
   try {
-    res = await siteJson(account, '/api/user/checkin', {
+    res = await checkinJson(account, '/api/user/checkin', {
       method: 'POST', headers: authHeaders(account), body: {}, signal: opts.signal,
     });
   } catch {
@@ -379,11 +384,11 @@ async function checkin(account, solver, today, opts = {}) {
   if (isTurnstileRequired(message) && solver?.enabled && solver.baseUrl) {
     const sitekey = await sitekeyOf(account, opts.signal);
     if (!sitekey) return outcomeOf("captcha", "verify", "站点要求 Turnstile，但取不到 sitekey");
-    const token = await solveTurnstile(solver, `${siteBase(account)}/`, sitekey, opts.signal);
+    const token = await solveTurnstile(solver, `${checkinBase(account)}/`, sitekey, opts.signal);
     if (!token) return outcomeOf("captcha", "verify", "Turnstile 求解失败，请到站点手动完成验证");
     let retry;
     try {
-      retry = await siteJson(account, `/api/user/checkin?turnstile=${encodeURIComponent(token)}`, {
+      retry = await checkinJson(account, `/api/user/checkin?turnstile=${encodeURIComponent(token)}`, {
         method: "POST", headers: authHeaders(account), body: {}, signal: opts.signal,
       });
     } catch {
@@ -569,7 +574,7 @@ let lastTempQuotaPoll = 0;
 let tempQuotaRunning = false;
 
 async function fetchTempQuota(account, month) {
-  const { status, data } = await siteJson(account, `/api/user/checkin?month=${month}`, {
+  const { status, data } = await checkinJson(account, `/api/user/checkin?month=${month}`, {
     headers: authHeaders(account),
   });
   if (status < 200 || status >= 300 || data?.success !== true) throw new Error(`checkin status http ${status}`);
@@ -1311,6 +1316,7 @@ async function server(input, options = {}, slot = 0) {
     const addPrompts = [
       { type: 'text', key: 'name', message: '站点名称', validate: v => String(v ?? '').trim() ? undefined : '请输入站点名称' },
       { type: 'text', key: 'siteUrl', message: 'NewAPI 站点地址（例如 https://api.example.com）', validate: v => { try { siteBase({ siteUrl: String(v ?? '').trim() }); return undefined; } catch { return '请输入有效的 HTTPS 站点地址'; } } },
+      { type: 'text', key: 'checkinSite', message: '签到站点地址（可留空，默认与 API 站点相同）', validate: v => { const text = String(v ?? '').trim(); if (!text) return undefined; try { siteBase({ siteUrl: text }); return undefined; } catch { return '请输入有效的 HTTPS 签到站点地址'; } } },
       { type: 'password', key: 'accessToken', message: '系统访问令牌 AT', validate: v => validAT(String(v ?? '')) ? undefined : '请输入有效的系统 AT（不能使用 sk- 模型 key）' },
       { type: 'text', key: 'userId', message: '站点用户 ID', validate: v => /^[1-9][0-9]{0,19}$/.test(String(v ?? '').trim()) ? undefined : '请输入数字用户 ID' },
       { type: 'text', key: 'tokenId', message: '已有模型令牌 ID（可留空自动选择）', validate: v => !String(v ?? '').trim() || /^[A-Za-z0-9_-]{1,128}$/.test(String(v).trim()) ? undefined : '令牌 ID 格式不正确' },
@@ -1318,8 +1324,9 @@ async function server(input, options = {}, slot = 0) {
     const addMethod = {
       type: 'api', keyless: true, label: 'NewAPI', prompts: addPrompts,
       async ask(inputs = {}) {
-        const keys = ['name', 'siteUrl', 'accessToken', 'userId', 'tokenId'];
-        const next = keys.find(key => inputs[key] === undefined || (key !== 'tokenId' && !String(inputs[key]).trim()));
+        const keys = ['name', 'siteUrl', 'checkinSite', 'accessToken', 'userId', 'tokenId'];
+        const optional = new Set(['checkinSite', 'tokenId']);
+        const next = keys.find(key => inputs[key] === undefined || (!optional.has(key) && !String(inputs[key]).trim()));
         if (next) return addPrompts.find(p => p.key === next);
         return null;
       },
@@ -1327,6 +1334,7 @@ async function server(input, options = {}, slot = 0) {
         try {
           const name = String(inputs.name ?? '').trim();
           const siteUrl = siteBase({ siteUrl: String(inputs.siteUrl ?? '').trim() });
+          const checkinSite = String(inputs.checkinSite ?? '').trim();
           const userId = String(inputs.userId ?? '').trim();
           const accessToken = String(inputs.accessToken ?? '').trim();
           const tokenId = String(inputs.tokenId ?? '').trim() || undefined;
@@ -1334,6 +1342,8 @@ async function server(input, options = {}, slot = 0) {
           if (!validAT(accessToken)) throw new LoginError('请输入系统 AT，不能使用 sk- 模型 key。');
           if (!/^[1-9][0-9]{0,19}$/.test(userId)) throw new LoginError('请输入正整数用户 ID。');
           if (tokenId && !/^[A-Za-z0-9_-]{1,128}$/.test(tokenId)) throw new LoginError('令牌 ID 格式不正确。');
+          let normalizedCheckinSite;
+          if (checkinSite) { try { normalizedCheckinSite = siteBase({ siteUrl: checkinSite }); } catch { throw new LoginError('签到站点地址无效。'); } }
           const providerId = derivedProviderId(siteUrl, userId, await addSiteIds(paths));
           const conflict = await addSiteConflict(paths, providerId);
           if (conflict) throw new LoginError(conflict);
@@ -1341,7 +1351,8 @@ async function server(input, options = {}, slot = 0) {
           validateConfig(cfg);
           if (cfg.accounts.some(a => a.providerId === providerId)) throw new LoginError('站点 ID 已存在。');
           if (cfg.accounts.some(a => siteBase(a) === siteUrl && String(a.userId) === userId)) throw new LoginError('同一站点和用户已经添加。');
-          const account = { providerId, name, siteUrl, userId, accessToken, tokenId, enabled: true, checkinEnabled: true, noticeEnabled: true };
+          const account = { providerId, name, siteUrl, userId, accessToken, tokenId, enabled: true, checkinEnabled: true, noticeEnabled: true,
+            ...(normalizedCheckinSite ? { checkinSite: normalizedCheckinSite } : {}) };
           validateConfig({ accounts: [account] });
           signal?.throwIfAborted();
           const selected = await syncExisting({ fetchBalance, listTokens, readTokenKey }, account, { tokenId, signal });

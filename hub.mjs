@@ -1,10 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { accountDay, assertProviderId, noticeKey, siteBase, validateConfig } from './core.mjs';
+import { accountDay, assertProviderId, checkinBase, noticeKey, siteBase, validateConfig } from './core.mjs';
 import { manualOnly } from './accounts.mjs';
 import { ownedEnabledTokens, validAT } from './login.mjs';
 
-const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
+const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'checkinSite', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
 const SITE_FIELDS = new Set(['providerId', 'siteUrl', 'userId', ...EDITABLE]);
 const has = (o, key) => Object.hasOwn(o ?? {}, key);
 const cleanKey = key => typeof key === 'string' && /^[A-Za-z0-9_-]{8,512}$/.test(key) && !/^nap_/i.test(key) && !key.includes('*') ? (key.startsWith('sk-') ? key : `sk-${key}`) : null;
@@ -36,6 +36,14 @@ export const pluginItemIds = item => [...new Set([
   typeof item?.id === 'string' ? item.id : undefined,
 ].filter(id => typeof id === 'string'))];
 
+function normalizeCheckinSite(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') throw new Error('invalid check-in site URL');
+  const text = value.trim();
+  if (!text) return '';
+  try { return siteBase({ siteUrl: text }); } catch { throw new Error('invalid check-in site URL'); }
+}
+
 function validateAddInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !SITE_FIELDS.has(k))) throw new Error('unsupported site fields');
   const providerId = assertProviderId(input.providerId);
@@ -46,7 +54,9 @@ function validateAddInput(input) {
   if (!validAT(input.accessToken)) throw new Error('accessToken must be a management AT, not a model key');
   if (!/^[1-9][0-9]{0,19}$/.test(String(input.userId ?? ''))) throw new Error('invalid user id');
   if (input.tokenId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(String(input.tokenId))) throw new Error('invalid token id');
-  return { ...input, providerId, siteUrl, userId: String(input.userId) };
+  const { checkinSite: rawCheckinSite, ...rest } = input;
+  const checkinSite = normalizeCheckinSite(rawCheckinSite);
+  return { ...rest, providerId, siteUrl, userId: String(input.userId), ...(checkinSite ? { checkinSite } : {}) };
 }
 
 const ROUTES = ['chat', 'responses', 'anthropic', 'gemini', 'decide', 'mediaURL', 'modelsURL'];
@@ -97,6 +107,7 @@ export function createHub(io) {
         const provider = io.findProvider(providers, a.providerId);
         return {
           providerId: a.providerId, name: a.name || a.providerId, siteUrl: siteBase(a), userId: String(a.userId),
+          checkinSite: a.checkinSite ? checkinBase(a) : null,
           accessTokenConfigured: Boolean(a.accessToken), apiKeyConfigured: Boolean(a.apiKey), proxyConfigured: Boolean(a.proxy),
           enabled: a.enabled !== false, checkinEnabled: !manualOnly(a),
           routeEnabled: a.routeEnabled ?? null, noticeEnabled: a.noticeEnabled !== false,
@@ -163,10 +174,17 @@ export function createHub(io) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('invalid site patch');
     if (Object.keys(patch).some(k => ['providerId', 'siteUrl', 'userId'].includes(k))) throw new Error('rebind is not an ordinary update; add a new site id instead');
     if (Object.keys(patch).some(k => !EDITABLE.has(k))) throw new Error('unsupported site fields');
+    const { checkinSite: rawCheckinSite, ...rest } = patch;
+    const hasCheckinSite = Object.hasOwn(patch, 'checkinSite');
+    const checkinSite = hasCheckinSite ? normalizeCheckinSite(rawCheckinSite) : undefined;
     return mutate(async cfg => {
       const site = cfg.accounts.find(a => a.providerId === id);
       if (!site) throw new Error('unknown site');
-      Object.assign(site, patch);
+      Object.assign(site, rest);
+      if (hasCheckinSite) {
+        if (checkinSite) site.checkinSite = checkinSite;
+        else delete site.checkinSite;
+      }
     }, expectedRevision);
   }
   async function remove(id, expectedRevision) {

@@ -33,7 +33,7 @@ test('plugin ownership matching is exact', () => {
 });
 
 test('site CRUD is locked, revision checked and never returns secrets', async t => {
-  const { hub } = await fixture(t);
+  const { paths, hub } = await fixture(t);
   let result = await hub.list();
   assert.equal(result.sites.length, 1);
   assert.ok(!JSON.stringify(result).includes(sample.accessToken));
@@ -41,6 +41,22 @@ test('site CRUD is locked, revision checked and never returns secrets', async t 
   assert.equal(updated.sites[0].checkinEnabled, false);
   await assert.rejects(() => hub.update('sample', { checkinEnabled: true }, result.revision), /revision/);
   await assert.rejects(() => hub.update('sample', { siteUrl: 'https://other.example' }, updated.revision), /rebind/);
+  const pinned = await hub.update('sample', { checkinSite: 'https://checkin.example/v1/' }, updated.revision);
+  assert.equal((await api.readJson(paths.accounts)).accounts[0].checkinSite, 'https://checkin.example');
+  assert.equal(pinned.sites[0].checkinSite, 'https://checkin.example');
+  await assert.rejects(() => hub.update('sample', { checkinSite: 'http://checkin.example' }, pinned.revision), /check-in site/);
+  const cleared = await hub.update('sample', { checkinSite: '' }, pinned.revision);
+  assert.equal(cleared.sites[0].checkinSite, null);
+  assert.equal(Object.hasOwn((await api.readJson(paths.accounts)).accounts[0], 'checkinSite'), false);
+});
+
+test('site add accepts a validated checkinSite override', async t => {
+  const { paths, hub } = await fixture(t, { accounts: [] });
+  const added = await hub.add({ ...sample, checkinSite: 'https://checkin.example/' });
+  assert.equal(added.sites[0].providerId, 'sample');
+  assert.equal(added.sites[0].checkinSite, 'https://checkin.example');
+  assert.equal((await api.readJson(paths.accounts)).accounts[0].checkinSite, 'https://checkin.example');
+  await assert.rejects(() => hub.add({ ...sample, providerId: 'other', userId: '420', checkinSite: 'http://checkin.example' }), /check-in site/);
 });
 
 test('first add works with empty config; duplicate ids and bad json fail closed', async t => {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { assertProviderId, siteBase, validateConfig } from './core.mjs';
+import { assertProviderId, checkinBase, siteBase, validateConfig } from './core.mjs';
 import { accountLabel, accountText, siteLabel } from './presentation.mjs';
 
 export const LEGACY_PROVIDER = 'newapi';
@@ -35,8 +35,10 @@ export function sameAccount(a, b) {
 }
 
 export function manualOnly(site) {
-  return site.checkinEnabled === false || site.providerId?.toLowerCase() === 'anyrouter' ||
-    /(^|\.)anyrouter\.top\.?$/i.test(new URL(siteBase(site)).hostname);
+  if (site.checkinEnabled === false || site.providerId?.toLowerCase() === 'anyrouter') return true;
+  const hosts = [siteBase(site)];
+  try { hosts.push(checkinBase(site)); } catch { /* invalid override is rejected by validateConfig */ }
+  return hosts.some((value) => /(^|\.)anyrouter\.top\.?$/i.test(new URL(value).hostname));
 }
 
 // Only a non-secret reference leaves the old directory during offline import.

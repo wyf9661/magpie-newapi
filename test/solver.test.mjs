@@ -13,6 +13,35 @@ function withFetch(fn, operation) {
   return Promise.resolve().then(operation).finally(() => { globalThis.fetch = original; });
 }
 
+test('Turnstile solver receives the check-in site as the page URL', async () => {
+  const calls = [];
+  const pinned = { ...account, checkinSite: 'https://checkin.example' };
+  let solverBody = null;
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    calls.push(`${method} ${u.host}${u.pathname}${u.search}`);
+    if (u.host === 'checkin.example') {
+      if (u.pathname === '/api/user/checkin' && method === 'GET') return json({ success: true, data: { stats: { checked_in_today: false } } });
+      if (u.pathname === '/api/user/checkin' && method === 'POST' && !u.search) return json({ success: false, message: 'Turnstile token 为空' });
+      if (u.pathname === '/api/user/checkin' && method === 'POST' && u.searchParams.get('turnstile')) {
+        return json({ success: true, data: { quota_awarded: 2000 } });
+      }
+      if (u.pathname === '/api/status') return json({ success: true, data: { turnstile_site_key: '0x4AAAAAA' } });
+    }
+    if (u.host === 'cf-solver:3000') {
+      if (u.pathname === '/solve') { solverBody = JSON.parse(String(opts.body)); return json({ token: '1.sync' }); }
+      if (u.pathname === '/createTask') return json({ detail: 'Not Found' }, 404);
+    }
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(pinned, solver, '2026-12-23');
+    assert.equal(result.outcome, 'success');
+    assert.equal(solverBody?.url, 'https://checkin.example/');
+    assert.equal(calls.includes('GET site.example/api/user/checkin'), false);
+  });
+});
+
 test('Turnstile refusal solves a token through GET /turnstile + /result and retries once', async () => {
   const calls = [];
   await withFetch(async (url, opts = {}) => {

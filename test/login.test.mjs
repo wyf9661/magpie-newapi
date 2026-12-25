@@ -75,8 +75,11 @@ test('manual add slot exposes validated NewAPI site fields and avoids ID collisi
   const { auth } = await plugin.server({ directory }, {}, 1);
   assert.equal(auth.provider, 'newapi-add');
   assert.equal(auth.methods[0].label, 'NewAPI');
-  assert.deepEqual(auth.methods[0].prompts.map(p => p.key), ['name', 'siteUrl', 'accessToken', 'userId', 'tokenId']);
+  assert.deepEqual(auth.methods[0].prompts.map(p => p.key), ['name', 'siteUrl', 'checkinSite', 'accessToken', 'userId', 'tokenId']);
   assert.equal((await auth.methods[0].ask({})).key, 'name');
+  assert.equal((await auth.methods[0].ask({ name: 'X' })).key, 'siteUrl');
+  assert.equal((await auth.methods[0].ask({ name: 'X', siteUrl: 'https://b.example' })).key, 'checkinSite');
+  assert.equal((await auth.methods[0].ask({ name: 'X', siteUrl: 'https://b.example', checkinSite: '' })).key, 'accessToken');
   const result = await auth.methods[0].authorize({ name: 'Conflict', siteUrl: 'https://b.example', accessToken: 'nap_management-fixture', userId: '43' });
   assert.equal(result.type, 'success');
   assert.equal(result.provider, second);
@@ -109,6 +112,7 @@ test('manual add success persists a native site and exposes the real provider af
   const result = await add.auth.methods[0].authorize({
     name: 'Community', siteUrl: 'https://community.example',
     accessToken: 'nap_new_site_management', userId: '42', tokenId: '5',
+    checkinSite: 'https://checkin.community.example/',
   });
   assert.equal(result.type, 'success');
   assert.equal(result.provider, derived);
@@ -118,6 +122,7 @@ test('manual add success persists a native site and exposes the real provider af
   const saved = await io.readJson(paths.accounts);
   assert.equal(saved.accounts.length, 20);
   assert.equal(saved.accounts.find(site => site.providerId === derived).nativeProvider, true);
+  assert.equal(saved.accounts.find(site => site.providerId === derived).checkinSite, 'https://checkin.community.example');
   const providers = [];
   for (let slot = 0; slot < 100; slot++) {
     const hooks = await plugin.server({ directory }, {}, slot);

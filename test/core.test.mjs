@@ -32,6 +32,40 @@ test('site URL normalizes a trailing NewAPI v1 suffix', () => {
   assert.equal(siteBase({ siteUrl: 'https://site.example/v1/' }), 'https://site.example');
 });
 
+test('check-in site override sends check-in reads and claims to its own origin', async () => {
+  const calls = [];
+  const pinned = { ...account, checkinSite: 'https://checkin.example/' };
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    calls.push(`${method} ${u.origin}${u.pathname}${u.search}`);
+    if (method === 'GET') return json({ success: true, data: { stats: { checked_in_today: false } } });
+    return json({ success: true, data: { quota_awarded: 2000 } });
+  }, async () => {
+    const result = await api.checkin(pinned, {}, '2026-12-14');
+    assert.equal(result.outcome, 'success');
+    assert.equal(result.rewardQuota, 2000);
+    assert.deepEqual(calls, [
+      'GET https://checkin.example/api/user/checkin?month=2026-12',
+      'POST https://checkin.example/api/user/checkin',
+    ]);
+  });
+});
+
+test('check-in site override leaves balance and other API calls on the API site', async () => {
+  const calls = [];
+  const pinned = { ...account, checkinSite: 'https://checkin.example' };
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push(`${opts.method ?? 'GET'} ${u.origin}${u.pathname}`);
+    return json({ success: true, data: { id: 419, quota: 500000, grants: { available: 0, records: [] } } });
+  }, async () => {
+    await api.fetchBalance(pinned);
+    await api.fetchTempQuota(pinned, '2026-12');
+    assert.deepEqual(calls, ['GET https://site.example/api/user/self', 'GET https://checkin.example/api/user/checkin']);
+  });
+});
+
 test('unknown check-in state never permits POST', async () => {
   const calls = [];
   await withFetch(async (url, opts) => { calls.push(opts.method); return json({ success: true, data: { enabled: true } }); }, async () => {
@@ -107,9 +141,11 @@ test('remote WAF script is never executed inside the plugin process', () => {
 });
 
 test('configuration validates identifiers, booleans, credentials and timezones', () => {
-  for (const patch of [ { providerId: '__proto__' }, { siteUrl: 'http://site.example' }, { accessToken: 'bad\r\ntoken' }, { enabled: 'false' }, { checkinTimeZone: 'Not/AZone' }, { quotaPerUsd: 0 }, { tempQuotaMinUsd: -1 } ]) {
+  for (const patch of [ { providerId: '__proto__' }, { siteUrl: 'http://site.example' }, { accessToken: 'bad\r\ntoken' }, { enabled: 'false' }, { checkinTimeZone: 'Not/AZone' }, { quotaPerUsd: 0 }, { tempQuotaMinUsd: -1 },
+    { checkinSite: 'http://checkin.example' }, { checkinSite: 'https://u:p@checkin.example' }, { checkinSite: 'https://checkin.example/?a=1' }, { checkinSite: 'https://checkin.example/#x' }, { checkinSite: 7 } ]) {
     assert.throws(() => api.validateConfig({ accounts: [{ ...account, ...patch }] }));
   }
+  assert.doesNotThrow(() => api.validateConfig({ accounts: [{ ...account, checkinSite: 'https://checkin.example' }] }));
   assert.doesNotThrow(() => api.validateConfig({ accounts: [{ ...account, accessToken: 'nap_fixture-token' }] }));
   assert.throws(() => api.validateConfig({ accounts: [{ ...account, apiKey: 'nap_management-token' }] }));
   assert.doesNotThrow(() => api.validateConfig({ accounts: [{ ...account, apiKey: 'sk_fixture-inference-key' }] }));

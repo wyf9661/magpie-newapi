@@ -22,6 +22,14 @@ export function siteBase(account) {
   return url.toString().replace(/\/$/, '');
 }
 
+// The check-in flow may live on a different origin than the API (for example a
+// dedicated check-in site). An empty value keeps the API site for compatibility.
+export function checkinBase(account) {
+  const value = account?.checkinSite;
+  if (value === undefined || value === null || value === '') return siteBase(account);
+  try { return siteBase({ siteUrl: value }); } catch { throw new Error('invalid check-in site URL'); }
+}
+
 export function endpointBase(value, label, allowHttpLocal = false) {
   let url;
   try { url = new URL(String(value)); } catch { throw new Error(`invalid ${label}`); }
@@ -52,6 +60,10 @@ export function validateConfig(cfg) {
     if (seen.has(pid)) throw new Error(`duplicate provider id: ${pid}`);
     seen.add(pid);
     siteBase(account);
+    if (account.checkinSite !== undefined && account.checkinSite !== null && account.checkinSite !== '') {
+      if (typeof account.checkinSite !== 'string') throw new Error(`invalid check-in site URL for ${pid}`);
+      try { siteBase({ siteUrl: account.checkinSite }); } catch { throw new Error(`invalid check-in site URL for ${pid}`); }
+    }
     if (typeof account.userId !== 'string' && typeof account.userId !== 'number') throw new Error(`invalid user id for ${pid}`);
     if (!USER_ID_RE.test(String(account.userId ?? ''))) throw new Error(`invalid user id for ${pid}`);
     if (typeof account.accessToken !== 'string' || !TOKEN_RE.test(account.accessToken)) throw new Error(`invalid access token for ${pid}`);

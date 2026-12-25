@@ -120,6 +120,8 @@ test('canonical URL and UID identify a site; reject stale manifests, conflicting
   await assert.rejects(store.resolve(record));
   for (const text of [file, '{', JSON.stringify(cfg)]) assert.equal((await hooks.auth.import([text]))[0].type, 'failed');
   assert.equal(manualOnly({ ...a, siteUrl: 'https://anyrouter.top', checkinEnabled: true }), true);
+  assert.equal(manualOnly({ ...a, siteUrl: 'https://api.example', checkinSite: 'https://anyrouter.top', checkinEnabled: true }), true);
+  assert.equal(manualOnly({ ...a, siteUrl: 'https://api.example', checkinSite: 'https://checkin.example', checkinEnabled: true }), false);
 });
 
 test('disabled standard check-in endpoint is reported inactive', () => {
