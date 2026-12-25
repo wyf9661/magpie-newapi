@@ -4,6 +4,7 @@
 
 import { mkdir, readFile, writeFile, rename, unlink, stat } from "node:fs/promises";
 import { acquireLease, releaseLease } from "./lease.mjs";
+import { readDocument } from './read-document.mjs';
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -97,17 +98,22 @@ function findProvider(doc, id) {
 // ---------------------------------------------------------------------------
 // HTTP（带超时；只打管理接口，永不打模型接口）
 // ---------------------------------------------------------------------------
-async function httpJson(url, { method = "GET", headers = {}, body, timeoutMs = HTTP_TIMEOUT_MS, proxy, signal } = {}) {
+async function httpJson(url, { method = "GET", headers = {}, body, timeoutMs = HTTP_TIMEOUT_MS, proxy, signal, management = false } = {}) {
+  const budget = timeoutSignal(signal, timeoutMs);
   const res = await fetch(url, {
     method,
     headers: { "User-Agent": UA, Accept: "application/json", ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: timeoutSignal(signal, timeoutMs),
+    signal: budget,
     // Management responses must not forward account headers through a redirect.
     redirect: "error",
     // 账号自有代理（Bun fetch 的 proxy 选项；magpie 插件宿主原样透传）。
     ...(proxy ? { proxy } : {}),
   });
+  if (management) {
+    const { raw, data } = await readDocument(res, budget);
+    return { status: res.status, data, raw, text: data ? '' : raw.slice(0, 200) };
+  }
   const raw = await res.text();
   let data = null;
   try { data = JSON.parse(raw); } catch { /* 非 JSON（如 CF 盾 HTML） */ }
@@ -132,7 +138,7 @@ function isShieldChallenge(raw) {
 async function siteJson(account, path, opts = {}) {
   const { base: overrideBase, ...rest } = opts;
   const base = overrideBase ?? siteBase(account);
-  const response = await httpJson(base + path, { ...rest, proxy: account.proxy })
+  const response = await httpJson(base + path, { ...rest, proxy: account.proxy, management: true })
     .catch(() => { throw new Error('站点请求未完成'); });
   if (response.data === null && isShieldChallenge(response.raw)) response.text = "站点要求浏览器人机验证；为安全起见插件不会执行站点返回的脚本";
   return response;

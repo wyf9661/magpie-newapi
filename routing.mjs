@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { siteBase } from './core.mjs';
+import { readDocument } from './read-document.mjs';
 import { flight } from './flight.mjs';
 
 const SDK = '@ai-sdk/openai-compatible';
@@ -75,8 +76,7 @@ export function createRouting(store, temporary, providerId) {
         headers: { Accept: 'application/json', Authorization: `Bearer ${context.key}` },
         signal: shared, redirect: 'error',
       });
-      if (!response.ok) throw unavailable();
-      const doc = await response.json();
+      const { data: doc } = await readDocument(response, shared, true);
       if (doc?.success === false || doc?.error) throw unavailable();
       shared.throwIfAborted();
       const latest = await store.resolve(auth, { signal: shared });
