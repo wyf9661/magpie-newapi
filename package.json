@@ -16,6 +16,7 @@
     "index.mjs",
     "site-plugins.mjs",
     "core.mjs",
+    "notices.mjs",
     "read-document.mjs",
     "flight.mjs",
     "lifecycle.mjs",

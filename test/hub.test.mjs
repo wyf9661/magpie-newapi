@@ -423,3 +423,41 @@ test('unknown notice response never erases the last good announcement', async t 
   assert.equal(notices.sites.sample.content, 'baseline');
   assert.ok(notices.sites.sample.error);
 });
+
+test('notice I/O is bounded, unlocked and stale site results cannot overwrite current events', async t => {
+  const accounts = Array.from({ length: 6 }, (_, i) => ({ ...sample, providerId: `s${i}`, siteUrl: `https://s${i}.example` }));
+  const { paths } = await fixture(t, { accounts });
+  const events = [{ providerId: 's1', at: 'before', read: false }];
+  await api.writeJsonAtomic(paths.notices, { sites: {}, events });
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  let active = 0, peak = 0, reads = 0;
+  const hub = createHub({ ...api, paths, siteJson: async account => {
+    reads++;
+    peak = Math.max(peak, ++active);
+    started.resolve();
+    await resume.promise;
+    active--;
+    return { status: 200, data: { success: true, data: 'site ' + account.providerId } };
+  } });
+  const work = hub.pollNotices();
+  await started.promise;
+  const lease = await api.acquireLease(paths);
+  try {
+    if (lease) {
+      await api.writeJsonAtomic(paths.notices, { sites: {}, events: [{ ...events[0], read: true }] });
+      accounts[0].accessToken = 'nap_changed_fixture';
+      await api.writeJsonAtomic(paths.accounts, { accounts });
+    }
+  } finally {
+    await api.releaseLease(lease);
+    resume.resolve();
+    await work;
+  }
+  assert.ok(lease);
+  assert.ok(peak > 1 && peak <= 4);
+  assert.equal(reads, accounts.length);
+  const result = await hub.notices();
+  assert.equal(result.events[0].read, true);
+  assert.equal(result.sites.s0, undefined);
+  assert.equal(result.sites.s1.content, 'site s1');
+});

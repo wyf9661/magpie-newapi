@@ -1,3 +1,4 @@
+import { pollNotices as runNotices } from './notices.mjs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { accountDay, assertProviderId, checkinBase, noticeKey, siteBase, validateConfig } from './core.mjs';
@@ -470,34 +471,9 @@ export function createHub(io) {
   }
 
   async function notices() { return (await readJson(noticePath, null)) ?? { sites: {}, events: [] }; }
-  async function pollNoticesLocked(force = false) {
-    const cfg = await config();
-    if (cfg.enabled === false || cfg.dryRun) return;
-    const doc = await notices(); doc.sites ??= {}; doc.events ??= [];
-    for (const account of cfg.accounts) {
-      if (account.enabled === false || account.noticeEnabled === false) continue;
-      const root = siteBase(account), id = account.providerId, previous = doc.sites[id];
-      if (!force && previous?.checkedAt && Date.now() - Date.parse(previous.checkedAt) < 3600000) continue;
-      const at = new Date().toISOString();
-      try {
-        // Public endpoint: never send an account's bearer token to announcements.
-        const response = await siteJson(account, '/api/notice', {});
-        const payload = response.data;
-        const raw = typeof payload === 'string' ? payload : payload?.success !== false && typeof payload?.data === 'string' ? payload.data : null;
-        if (response.status < 200 || response.status >= 300 || raw === null || raw.length > 65536) throw new Error('unreadable notice');
-        const content = raw.trim();
-        const hash = noticeKey(content);
-        const changed = previous && previous.siteUrl === root && hash !== previous.hash;
-        if (changed && content) doc.events.push({ providerId: id, siteUrl: root, at, hash, content, read: false });
-        doc.sites[id] = { siteUrl: root, content, hash, checkedAt: at, changedAt: changed ? at : previous?.changedAt ?? null };
-      } catch {
-        doc.sites[id] = { ...(previous ?? { siteUrl: root }), checkedAt: at, error: '公告读取失败，保留上次内容' };
-      }
-      doc.events = doc.events.slice(-200);
-      await writeJsonAtomic(noticePath, doc);
-    }
+  async function pollNotices(force = false) {
+    return runNotices({ paths, config, notices, locked, siteJson, save: doc => writeJsonAtomic(noticePath, doc) }, force);
   }
-  async function pollNotices(force = false) { return locked(() => pollNoticesLocked(force)); }
   async function markNoticesRead() {
     return locked(async () => {
       const doc = await notices(); for (const event of doc.events) event.read = true;
@@ -510,5 +486,5 @@ export function createHub(io) {
     const account = cfg.accounts.find(a => a.providerId === id);
     return account ? { account, cfg } : null;
   }
-  return { list, add, update, remove, ensure, ensureLocked, reconcile, plan, pollProvidersLocked, notices, pollNotices, pollNoticesLocked, markNoticesRead, site };
+  return { list, add, update, remove, ensure, ensureLocked, reconcile, plan, pollProvidersLocked, notices, pollNotices, markNoticesRead, site };
 }

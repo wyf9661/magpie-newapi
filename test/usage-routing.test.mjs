@@ -282,3 +282,22 @@ for (const change of ['logout', 'replace', 'proxy']) {
     if (change !== 'proxy') assert.deepEqual(await list(auth), {});
   });
 }
+
+test('read-only refresh rechecks the account after unlocked I/O and discards a replaced login', async t => {
+  const a = site('a');
+  const { paths, save, mocks } = await setup(t, [a]);
+  let available;
+  mocks['/api/user/checkin'] = async () => {
+    const lease = await io.acquireLease(paths);
+    available = Boolean(lease);
+    try {
+      a.accessToken = 'nap_changed_fixture';
+      await save();
+    } finally { await io.releaseLease(lease); }
+    return ok({ checked_in_today: true });
+  };
+  const result = await io.refreshOne(paths, 'a');
+  assert.equal(available, true);
+  assert.equal(result.outcome, 'error');
+  assert.equal(await io.readJson(paths.state, null), null);
+});

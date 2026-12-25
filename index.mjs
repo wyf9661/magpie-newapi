@@ -917,24 +917,40 @@ async function manualCheckin(paths, providerId, native) {
 // 只读刷新：只 GET 状态，绝不 POST。已有确定结果的站不降级：
 // 成功的结果和奖励保留，只在缺奖励时补上，并记下刷新时间。
 async function refreshOne(paths, providerId) {
-  const result = await withSchedulerLease(paths, () => refreshOneLocked(paths, providerId));
-  if (result !== false) return result;
-  const cfg = await readJson(paths.accounts, null);
-  const code = cfg?.dryRun ? "dry-run" : cfg?.enabled === false ? "disabled" : "busy";
-  return { providerId, ...outcomeOf("error", code, code === "busy" ? "调度器正在跑，稍后刷新" : "Refresh blocked by configuration") };
+  providerId = assertProviderId(providerId);
+  const blocked = () => ({ providerId, ...outcomeOf('error', 'busy', '调度器正在跑，稍后刷新') });
+  let lease = await acquireLease(paths);
+  if (!lease) return blocked();
+  try {
+    const cfg = await readJson(paths.accounts, null);
+    if (!cfg?.accounts?.length || cfg.enabled === false || cfg.dryRun) {
+      return { providerId, ...outcomeOf('error', cfg?.dryRun ? 'dry-run' : 'disabled', 'Refresh blocked by configuration') };
+    }
+    validateConfig(cfg);
+    const account = cfg.accounts.find(a => a.providerId === providerId);
+    if (!account) return outcomeOf('error', 'unknown-site', `配置里没有 ${providerId}`);
+    const today = accountDay(account, cfg);
+    const previous = (await readJson(paths.state, null))?.accounts?.[providerId]?.checkin;
+    if (account.checkinFormat !== 'quest') {
+      await releaseLease(lease);
+      lease = null;
+    }
+    const result = await checkin(account, cfg.solver, today, { readOnly: true })
+      .catch(() => outcomeOf('error', 'network', '状态查询失败，未提交签到'));
+    if (!lease) {
+      lease = await acquireLease(paths);
+      if (!lease) return blocked();
+      const latest = await readJson(paths.accounts, null);
+      const current = (await readJson(paths.state, null))?.accounts?.[providerId]?.checkin;
+      if (JSON.stringify(latest) !== JSON.stringify(cfg) || accountDay(account, cfg) !== today ||
+          JSON.stringify(current) !== JSON.stringify(previous)) return blocked();
+    }
+    return await saveRefresh(paths, account, today, result);
+  } finally { await releaseLease(lease); }
 }
 
-async function refreshOneLocked(paths, providerId) {
-  providerId = assertProviderId(providerId);
-  const cfg = await readJson(paths.accounts, null);
-  validateConfig(cfg);
-  if (!cfg || cfg.enabled === false || cfg.dryRun) return outcomeOf("error", cfg?.dryRun ? "dry-run" : "disabled", "Refresh blocked by configuration");
-  const account = (cfg?.accounts ?? []).find((a) => a?.providerId === providerId);
-  if (!account) return outcomeOf("error", "unknown-site", `配置里没有 ${providerId}`);
-  let today;
-  try { today = accountDay(account, cfg); } catch { today = todayIn("Asia/Shanghai"); }
-  const r = await checkin(account, cfg.solver, today, { readOnly: true })
-    .catch((e) => outcomeOf("error", "network", e.message));
+async function saveRefresh(paths, account, today, r) {
+  const { providerId } = account;
   const state = (await readJson(paths.state, null)) ?? { accounts: {} };
   state.accounts ??= {};
   const entry = { ...(state.accounts[providerId] ?? { name: account.name, providerId }) };
@@ -1126,8 +1142,13 @@ async function tick(paths) {
       await hub.pollProvidersLocked();
     }
     if (Date.now() - lastNoticePoll >= 60 * 60_000) {
-      lastNoticePoll = Date.now();
-      await hub.pollNoticesLocked();
+      await releaseLease(lease);
+      lease = null;
+      if (await hub.pollNotices()) lastNoticePoll = Date.now();
+      lease = await acquireLease(paths);
+      if (!lease) return;
+      const latest = await readJson(paths.accounts, null);
+      if (!latest?.accounts?.length || latest.enabled === false || latest.dryRun) return;
     }
     const quotaState = await readJson(paths.state, null);
     const expired = Object.values(quotaState?.accounts ?? {}).some(a => a.tempQuota?.expiresAt && Date.parse(a.tempQuota.expiresAt) <= Date.now() && a.tempQuota.availableUsd > 0);

@@ -13,8 +13,8 @@ function dead(pid) {
 // Publish a NONEMPTY directory atomically. A delayed reaper can only unlink
 // the dead process's unique marker; rmdir cannot remove a published successor.
 // Never rename a shared pathname away based on an earlier read of its owner.
-async function guard(base, token) {
-  const path = join(base, '.scheduler-guard');
+async function guard(base, token, scope) {
+  const path = join(base, `.${scope}-guard`);
   const name = `${process.pid}-${token}`;
   const stage = `${path}-${name}`;
   await mkdir(stage, { mode: 0o700 });
@@ -64,12 +64,13 @@ async function abandoned(dir, owner) {
 
 // Keep the existing on-disk owner contract for older hosts. Only the guard
 // holder may inspect, reclaim, create or release the legacy lease.
-export async function acquireLease({ base }) {
+export async function acquireLease({ base }, scope = 'scheduler') {
+  if (!/^[a-z0-9-]{1,96}$/.test(scope)) throw new Error('Invalid lease scope');
   await mkdir(base, { recursive: true, mode: 0o700 });
   const token = randomUUID();
-  const close = await guard(base, token);
+  const close = await guard(base, token, scope);
   if (!close) return null;
-  const dir = join(base, 'scheduler.lock.d');
+  const dir = join(base, `${scope}.lock.d`);
   const owner = join(dir, 'owner.json');
   let leased = false;
   try {
