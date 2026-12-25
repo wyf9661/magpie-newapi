@@ -41,6 +41,11 @@ export function endpointBase(value, label, allowHttpLocal = false) {
   return url.toString().replace(/\/+$/, '');
 }
 
+// 账号密码是否都配置齐（续期能否尝试的唯一依据）。
+export const loginConfigured = account =>
+  typeof account?.checkinUsername === 'string' && account.checkinUsername.trim() !== ''
+  && typeof account?.checkinPassword === 'string' && account.checkinPassword.trim() !== '';
+
 // 签到凭据（cookie / 账号密码）只接受可打印 ASCII，换行会污染请求头或表单。
 // 返回该字段是否已配置；配置了但非法时抛错。
 function hasCheckinText(value, label, pid) {
@@ -84,7 +89,7 @@ export function validateConfig(cfg) {
     if (hasLoginUser !== hasLoginPassword) {
       throw new Error(`check-in login username and password must be set together (${pid})`);
     }
-    const hasLogin = hasLoginUser && hasLoginPassword;
+    const hasLogin = loginConfigured(account);
     if (checkinFormat === 'quest' && !hasCookie && !hasLogin) {
       throw new Error(`check-in cookie is required for the quest check-in format (${pid})`);
     }

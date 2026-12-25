@@ -5,7 +5,7 @@
 // checkinCookie，只随签到站（checkinBase）的 quest 请求发送；会话过期时用
 // checkinUsername/checkinPassword 重新登录站点（Turnstile 复用 solver），把新
 // cookie 写回 accounts.json 后重试一次。
-import { checkinBase, formBody, timeoutSignal } from './core.mjs';
+import { checkinBase, formBody, loginConfigured, timeoutSignal } from './core.mjs';
 
 // 宿主能力由 index.mjs 注入：本模块不碰调度、账本或 magpie CLI。
 export function createQuest(io) {
@@ -180,11 +180,6 @@ export function createQuest(io) {
   // 再用面板 access_token 换一张新的 quest cookie，写回 accounts.json 后重试一次。
   // 密码只发给签到站同源的 /api/user/login；Turnstile 复用 solver。
   // ---------------------------------------------------------------------------
-  function questCanRelogin(account) {
-    return typeof account.checkinUsername === 'string' && account.checkinUsername.trim() !== ''
-      && typeof account.checkinPassword === 'string' && account.checkinPassword.trim() !== '';
-  }
-
   // site-login 可能同时下发「清旧 + 设新」多条 Set-Cookie：只接受可用的 quest 值。
   // 空值、Max-Age<=0、已过期的一律丢弃；Path=/quest 的优先。
   function questCookieFrom(res) {
@@ -211,7 +206,7 @@ export function createQuest(io) {
   }
 
   async function questRelogin(account, solver, opts = {}) {
-    if (!questCanRelogin(account)) return null;
+    if (!loginConfigured(account)) return null;
     const base = checkinBase(account);
     const origin = questOrigin(account);
     let sitekey = null;
@@ -276,7 +271,7 @@ export function createQuest(io) {
       const saved = await saveQuestCookie(opts.paths, account.providerId, cookie);
       if (!saved) log(`${account.name ?? account.providerId}: 新的 quest cookie 未写回 accounts.json`);
     };
-    if (!hasCookie && questCanRelogin(account)) {
+    if (!hasCookie && loginConfigured(account)) {
       const cookie = await questRelogin(account, solver, opts);
       if (!cookie) return outcomeOf('error', 'login', '签到会话缺失，自动登录未成功，请到站点手动签到');
       await persist(cookie);
@@ -284,7 +279,7 @@ export function createQuest(io) {
       return attempt(cookie);
     }
     const outcome = await attempt();
-    if (outcome.code !== 'login' || !questCanRelogin(account)) return outcome;
+    if (outcome.code !== 'login' || !loginConfigured(account)) return outcome;
     const cookie = await questRelogin(account, solver, opts);
     if (!cookie) return outcome;
     await persist(cookie);
