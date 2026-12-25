@@ -140,8 +140,8 @@ test('manual add success persists a native site and exposes the real provider af
 });
 test('password and AT login methods use the same site identity; only selected existing key and AT persist', async t => {
   const { auth, login, calls, directory, store, site } = await setup(t);
-  assert.equal(auth.methods.length, 2);
-  assert.deepEqual(auth.methods.map(method => method.label), ['站点账号密码登录', 'AT + 用户 ID 登录']);
+  assert.equal(auth.methods.length, 3);
+  assert.deepEqual(auth.methods.map(method => method.label), ['站点账号密码登录', 'AT + 用户 ID 登录', 'API Key 直连']);
   for (const m of auth.methods) assert.equal(m.prompts.filter(p => p.type === 'password').length, 1);
   const a = await login(pwd);
   assert.equal(a.type, 'success');
@@ -259,10 +259,16 @@ test('reject management tokens, mismatched key response, masks and invalid input
   }
   options.key = () => json({ id: 9, key: inference });
   assert.equal((await login(at)).type, 'failed');
-  for (const patch of [{ accessToken: 'sk-invalid' }, { tokenId: '../5' }, { userId: '0' }, { userId: '' }, { userId: '43' }]) {
+  for (const patch of [{ accessToken: 'sk-invalid' }, { tokenId: '../5' }, { userId: '0' }, { userId: '' }]) {
     assert.equal((await login({ ...at, ...patch })).type, 'failed');
     assert.equal(calls.length, 0);
   }
+  // A different valid user ID is a second identity on the same site, not a
+  // rebind: it reaches the site and fails there on the identity recheck.
+  assert.equal((await login({ ...at, userId: '43' })).type, 'failed');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, '/api/user/self');
+  assert.equal(await io.readJson(paths.auth, null), null);
   assert.equal((await login(at, 1, AbortSignal.abort())).type, 'failed');
   assert.equal(calls.length, 0);
   await io.writeJsonAtomic(paths.accounts, { dryRun: true, accounts: [] });

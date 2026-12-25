@@ -63,7 +63,7 @@ test('account presentation does not expose credentials or offer removed key acti
   const paths = io.pathsOf(directory);
   await io.writeJsonAtomic(paths.accounts, { accounts: [site] });
   const { auth } = await plugin.server({ directory });
-  assert.deepEqual(auth.methods.map(method => method.type), ['oauth', 'oauth']);
+  assert.deepEqual(auth.methods.map(method => method.type), ['oauth', 'oauth', 'api']);
   assert.ok(!JSON.stringify(auth).includes(MANAGEMENT_AT));
   assert.ok(!JSON.stringify(auth).includes(MODEL_KEY));
   assert.ok(!JSON.stringify(auth).includes('show-api-key'));

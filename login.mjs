@@ -1,5 +1,5 @@
 import { constants, createPublicKey, publicEncrypt } from 'node:crypto';
-import { identity, modelKey, signInRecord, siteProviderId } from './accounts.mjs';
+import { identity, modelKey, panelSite, signInRecord, siteProviderId } from './accounts.mjs';
 import { siteBase, validateConfig } from './core.mjs';
 
 // Only local, fixed explanations may cross the host's error/log boundary.
@@ -74,41 +74,43 @@ export async function syncExisting(io, site, { tokenId, signal } = {}) {
 }
 
 export function loginMethods(store, io, fixedSite, providerId = siteProviderId(fixedSite)) {
-  async function login(kind, inputs, signal) {
+  async function login(kind, inputs, signal, again) {
     try {
       signal?.throwIfAborted();
-      const cfg = await store.config();
-      if (cfg.enabled === false || cfg.dryRun) fail('插件已停用或处于试运行模式。');
-      if (!fixedSite || siteProviderId(fixedSite) !== providerId) fail('站点配置已变化，请刷新供应商列表。');
-      const site = { ...fixedSite, siteUrl: siteBase(fixedSite), userId: String(fixedSite.userId) };
-      const tokenId = text(inputs.tokenId) || text(fixedSite.tokenId) ||
-        await store.previousTokenId(identity(fixedSite).uid, providerId);
-      if (tokenId && !tokenIdOK(tokenId)) fail('令牌 ID 格式不正确。');
-      const login = kind === 'password' ? await passwordLogin(io, site, inputs, signal)
+      const fixed = await store.site(fixedSite);
+      const retry = again ? await store.resolve(again) : null;
+      if (retry?.direct) fail('直连账号不能改为面板账号，请添加新账号。');
+      const suppliedToken = text(inputs.tokenId);
+      if (suppliedToken && !tokenIdOK(suppliedToken)) fail('令牌 ID 格式不正确。');
+      const login = kind === 'password' ? await passwordLogin(io, fixed, inputs, signal)
         : { userId: text(inputs.userId), accessToken: text(inputs.accessToken) };
-      if (!validId(login.userId) || String(login.userId) !== site.userId || !validAT(login.accessToken)) fail('用户 ID 必须与此站点供应商绑定一致；AT 必须是系统访问令牌。');
-      Object.assign(site, login);
-      const legacy = await store.legacy(identity(site).uid);
-      if (!legacy || legacy.providerId !== fixedSite.providerId || legacy.enabled === false) fail('该站点配置不存在或已停用。');
-      const account = { ...legacy, ...site };
-      validateConfig({ accounts: [account] });
-      const previous = await store.previousIdentity(identity(site).uid, providerId);
-      const selected = await syncExisting(io, account, { tokenId, signal });
+      if (!validId(login.userId) || !validAT(login.accessToken)) fail('请输入有效用户 ID 和系统访问令牌。');
+      const uid = identity({ ...fixed, userId: login.userId }).uid;
+      if (retry && retry.uid !== uid) fail('账号与所选行不一致，请添加新账号。');
+      const primary = String(fixed.userId) === String(login.userId);
+      const site = { ...panelSite(fixed, login.userId), ...login };
+      validateConfig({ accounts: [site] });
+      const previous = await store.previous(uid, providerId, fixed);
+      const tokenId = suppliedToken || site.tokenId || previous.tokenId;
+      const selected = await syncExisting(io, site, { tokenId, signal });
+      const latest = await store.site(fixedSite);
+      if (latest.providerId !== fixed.providerId || latest.userId !== fixed.userId || latest.proxy !== fixed.proxy || latest.tokenId !== fixed.tokenId) fail('站点配置已变更，请重新登录。');
+      if (retry) await store.resolve(again);
       signal?.throwIfAborted();
       if (kind === 'password' && selected.key === modelKey(inputs.password)) fail('站点响应异常，未保存账号。');
       return signInRecord({ ...site,
-        username: selected.username || site.username || previous.username,
+        username: selected.username || previous.username || site.username,
         email: selected.email || previous.email || site.email,
         group: selected.group || previous.plan,
-      }, { ...selected, legacyId: legacy?.providerId });
+      }, { ...selected, legacyId: fixed.providerId, managed: !primary });
     } catch (e) { return failed(e); }
   }
   // The host's automatic callback stores only the explicitly constructed result,
   // never the prompt answers (including on hosts that merged API inputs).
   function method(kind, label, prompts) {
     return { type: 'oauth', label, prompts: [...prompts, tokenPrompt],
-      authorize: async (inputs = {}) => ({ method: 'auto', url: '', instructions: '正在核对账号和已有模型令牌…',
-        callback: async (_code, { signal } = {}) => login(kind, inputs, signal) }) };
+      authorize: async (inputs = {}, { account } = {}) => ({ method: 'auto', url: '', instructions: '正在核对账号和已有模型令牌…',
+        callback: async (_code, { signal } = {}) => login(kind, inputs, signal, account) }) };
   }
   return [
     method('password', '站点账号密码登录', [
@@ -116,7 +118,7 @@ export function loginMethods(store, io, fixedSite, providerId = siteProviderId(f
       hidden('password', '站点密码（仅本次登录使用）'),
     ]),
     method('at', 'AT + 用户 ID 登录', [hidden('accessToken', '系统访问令牌 AT（非模型 key）'),
-      { type: 'text', key: 'userId', message: '绑定的站点用户 ID', validate: v => validId(text(v)) ? undefined : '请输入有效的数字用户 ID' },
+      { type: 'text', key: 'userId', message: '站点用户 ID', validate: v => validId(text(v)) ? undefined : '请输入有效的数字用户 ID' },
     ]),
   ];
 }

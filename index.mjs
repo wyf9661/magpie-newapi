@@ -13,6 +13,7 @@ import { HTTP_TIMEOUT_MS, accountDay, assertProviderId, checkinBase, endpointBas
 import { assertBinding, createHub, idsIn, ownPluginSpec, pluginItems, pluginItemIds } from "./hub.mjs";
 
 import { SOURCE, accountStore, sameAccount, manualOnly, siteProviderId, identity, siteAssignments, signInRecord } from "./accounts.mjs";
+import { directMethod, directBinding } from './direct.mjs';
 import { loginMethods, ownedEnabledTokens, syncExisting, validAT } from './login.mjs';
 import { createBindings } from './bindings.mjs';
 import { createRouting } from './routing.mjs';
@@ -829,7 +830,7 @@ function bumpAttempts(state, pid, today) {
 }
 
 // 签到历史：只记结果，不记凭据；写失败不影响主流程。
-async function recordCheckin(paths, account, outcome, source, today) {
+async function recordCheckin(paths, account, outcome, source, today, accountUid) {
   try {
     const doc = (await readJson(paths.history, null)) ?? { records: [] };
     doc.records ??= [];
@@ -841,6 +842,7 @@ async function recordCheckin(paths, account, outcome, source, today) {
       outcome: outcome?.outcome ?? "error",
       code: outcome?.code ?? outcome?.outcome ?? "error",
       message: String(outcome?.message ?? "").slice(0, 160),
+      ...(accountUid ? { accountUid } : {}),
       rewardQuota: typeof outcome?.rewardQuota === "number" ? outcome.rewardQuota : null,
       source: ['manual', 'scheduled', 'native'].includes(source) ? source : 'round',
     });
@@ -879,14 +881,16 @@ async function manualCheckin(paths, providerId, native, scheduled) {
     if (scheduled && (JSON.stringify(account) !== JSON.stringify(scheduled.site) ||
         JSON.stringify(cfg.schedule) !== JSON.stringify(scheduled.schedule))) return busy();
     const today = accountDay(account, cfg);
+    const ledgerKey = current?.ledgerKey ?? providerId;
+    const claim = ledgerKey === providerId ? claimPath(paths, providerId, today) : join(paths.claims, `checkin-account-${current.uid}-${today}`);
     let state = (await readJson(paths.state, null)) ?? { accounts: {} };
     state.accounts ??= {};
-    const lockedPrevious = state.accounts[providerId] ?? {};
+    const lockedPrevious = state.accounts[ledgerKey] ?? {};
     if (lockedPrevious.checkinAttempts?.date === today && DEFINITIVE.has(lockedPrevious.checkin?.outcome)) {
       return { ...outcomeOf(lockedPrevious.checkin.outcome, lockedPrevious.checkin.code ?? lockedPrevious.checkin.outcome,
         "今天已经签过，不重复领取", lockedPrevious.checkin.rewardQuota ?? null), providerId, name: account.name, skipped: true };
     }
-    if (existsSync(claimPath(paths, providerId, today))) {
+    if (existsSync(claim)) {
       return { ...outcomeOf("already", "already", "Daily claim already recorded"), providerId, name: account.name, skipped: true };
     }
     if (native) {
@@ -896,7 +900,7 @@ async function manualCheckin(paths, providerId, native, scheduled) {
         return outcomeOf('waiting', 'time', '未到站点签到时间，等待原定时任务');
       }
     }
-    if ((native || scheduled) && attemptsToday(state, providerId, today) >= MAX_CHECKIN_ATTEMPTS) {
+    if ((native || scheduled) && attemptsToday(state, ledgerKey, today) >= MAX_CHECKIN_ATTEMPTS) {
       return outcomeOf('waiting', 'limit', '已用完今日自动签到次数');
     }
     reservation = await acquireLease(paths, reservationName(account, today));
@@ -919,10 +923,10 @@ async function manualCheckin(paths, providerId, native, scheduled) {
       if (owner?.token !== reservation.token || owner.pid !== process.pid || accountDay(account, cfg) !== today ||
           JSON.stringify(latestCfg) !== JSON.stringify(cfg) ||
           (native && (latest?.uid !== current.uid || latest?.key !== current.key ||
-            JSON.stringify(latest.site) !== JSON.stringify(account))) || existsSync(claimPath(paths, providerId, today))) return false;
+            JSON.stringify(latest.site) !== JSON.stringify(account))) || existsSync(claim)) return false;
       state = (await readJson(paths.state, null)) ?? { accounts: {} };
       state.accounts ??= {};
-      const previous = state.accounts[providerId] ?? {};
+      const previous = state.accounts[ledgerKey] ?? {};
       confirmed = ['checkin', 'checkinAttempts', 'manualAttempts'].every(k =>
         JSON.stringify(previous[k]) === JSON.stringify(lockedPrevious[k]));
       return confirmed;
@@ -934,9 +938,9 @@ async function manualCheckin(paths, providerId, native, scheduled) {
     });
     if (!confirmed) return busy();
     const at = new Date().toISOString();
-    if (native || scheduled) bumpAttempts(state, providerId, today);
-    const entry = { ...state.accounts[providerId], name: account.name, providerId };
-    entry.checkinAttempts = { date: today, n: attemptsToday(state, providerId, today) };
+    if (native || scheduled) bumpAttempts(state, ledgerKey, today);
+    const entry = { ...state.accounts[ledgerKey], name: account.name, providerId };
+    entry.checkinAttempts = { date: today, n: attemptsToday(state, ledgerKey, today) };
     entry.checkin = { ...outcome, at, ...(scheduled ? { scheduledTime: account.checkinTime } : { manual: !native }) };
     if (!native && !scheduled) {
       const seen = entry.manualAttempts;
@@ -945,13 +949,13 @@ async function manualCheckin(paths, providerId, native, scheduled) {
     if (!scheduled) {
       try { entry.balance = await fetchBalance(account); } catch { entry.balance = { error: '余额查询失败' }; }
     }
-    state.accounts[providerId] = entry;
+    state.accounts[ledgerKey] = entry;
     await writeJsonAtomic(paths.state, state);
     if (DEFINITIVE.has(outcome.outcome)) {
       await mkdir(paths.claims, { recursive: true, mode: 0o700 }).catch(() => {});
-      await writeFile(claimPath(paths, providerId, today), at, { mode: 0o600 }).catch(() => {});
+      await writeFile(claim, at, { mode: 0o600 }).catch(() => {});
     }
-    await recordCheckin(paths, account, outcome, scheduled ? 'scheduled' : native ? 'native' : 'manual', today);
+    await recordCheckin(paths, account, outcome, scheduled ? 'scheduled' : native ? 'native' : 'manual', today, ledgerKey === providerId ? undefined : current.uid);
     return { providerId, name: account.name, at, ...outcome };
   } finally {
     try { await releaseLease(reservation); }
@@ -1229,6 +1233,13 @@ async function readySites(paths, pending) {
   const ready = [];
   for (const [id, uid] of pending) {
     const matching = Object.entries(saved).filter(([key]) => key === id || key.startsWith(id + '#'));
+    const direct = cfg.directSites?.find(a => a.providerId === id);
+    if (direct) {
+      if (matching.some(([, login]) => {
+        try { return login.uid === uid && !!directBinding(login, direct); } catch { return false; }
+      })) ready.push(id);
+      continue;
+    }
     const login = matching[0]?.[1];
     const site = cfg.accounts.find(a => a.providerId === id);
     if (matching.length !== 1 || !site?.nativeProvider || site.enabled === false || login?.type !== 'oauth' ||
@@ -1273,7 +1284,7 @@ async function addSiteIds(paths, load = readJson, config) {
   for (const id of idsIn(providerDoc, 'providers')) used.add(id);
   for (const id of idsIn(providerDoc, 'groups')) used.add(id);
   const accountCfg = config ?? await load(paths.accounts, { accounts: [] });
-  if (Array.isArray(accountCfg.accounts)) for (const a of accountCfg.accounts) if (a?.providerId) used.add(a.providerId);
+  for (const a of [...(accountCfg.accounts ?? []), ...(accountCfg.directSites ?? [])]) if (a?.providerId) used.add(a.providerId);
   const saved = paths.auth ? await load(paths.auth, {}) : {};
   for (const key of Object.keys(saved)) {
     used.add(key);
@@ -1331,7 +1342,7 @@ async function siteAtSlot(paths, slot) {
       const cfg = await readJson(paths.accounts, { accounts: [] });
       validateConfig(cfg);
       const saved = paths.auth ? await readJson(paths.auth, {}) : {};
-      const sites = siteAssignments(cfg.accounts, saved).sort((a, b) => a.providerId.localeCompare(b.providerId));
+      const sites = [...siteAssignments(cfg.accounts, saved), ...(cfg.directSites ?? [])].sort((a, b) => a.providerId.localeCompare(b.providerId));
       if (sites.length > 100) return [];
       const existing = await readJson(paths.providers, null);
       const groupIds = new Set(idsIn(existing, 'groups'));
@@ -1408,6 +1419,7 @@ async function server(input, options = {}, slot = 0) {
           validateConfig(cfg);
           const existing = cfg.accounts.find(a => siteBase(a) === siteUrl && String(a.userId) === userId);
           const uid = identity({ siteUrl, userId }).uid;
+          if (!existing && [...cfg.accounts, ...(cfg.directSites ?? [])].some(a => siteBase(a) === siteUrl)) throw new LoginError('站点已存在，请从现有供应商添加账号。');
           if (existing && pending.get(uid) !== existing.providerId) throw new LoginError('同一站点和用户已经添加。');
           const providerId = existing?.providerId ?? derivedProviderId(siteUrl, userId, await addSiteIds(paths, readJson, cfg));
           const account = { providerId, name, siteUrl, userId, accessToken, tokenId, enabled: true, checkinEnabled: true, noticeEnabled: true,
@@ -1440,9 +1452,24 @@ async function server(input, options = {}, slot = 0) {
         }
       },
     };
+    const addDirect = directMethod({ adding: true,
+      prepare: async inputs => {
+        const siteUrl = siteBase({ siteUrl: inputs.siteUrl });
+        const cfg = await readJson(paths.accounts, { accounts: [] });
+        validateConfig(cfg);
+        if (cfg.enabled === false || cfg.dryRun || cfg.accounts.length + (cfg.directSites?.length ?? 0) >= 100 ||
+            [...cfg.accounts, ...(cfg.directSites ?? [])].some(a => siteBase(a) === siteUrl)) throw new LoginError('站点已存在或不可用。');
+        return { providerId: derivedProviderId(siteUrl, 'direct', await addSiteIds(paths, readJson, cfg)), name: inputs.name.trim(), siteUrl };
+      },
+      commit: async (site, uid, signal) => {
+        await hubOf(paths).addDirect(site, signal);
+        siteSlots.delete(paths.base);
+        if (hostManaged) scheduleHostRelist(site.providerId, uid);
+      },
+    });
     return {
       config: async cfg => { cfg.provider ??= {}; cfg.provider[ADD_SITE_ID] = { name: 'NewAPI', website: '', npm: '@ai-sdk/openai-compatible', api: '', models: {}, billing: 'payg' }; },
-      auth: { provider: ADD_SITE_ID, icon: NEWAPI_ICON, single: true, methods: [addMethod] },
+      auth: { provider: ADD_SITE_ID, icon: NEWAPI_ICON, single: true, methods: [addMethod, addDirect] },
       provider: { id: ADD_SITE_ID, models: async () => ({}) },
     };
   }
@@ -1454,9 +1481,15 @@ async function server(input, options = {}, slot = 0) {
     oldProvider: async id => findProvider(await readJson(paths.providers, null), id),
     ledger: async id => (await readJson(paths.state, null))?.accounts?.[id],
     claim: (id, current) => manualCheckin(paths, id, current) };
+  const prepareDirect = async () => (await store.site(site));
+  const direct = directMethod({ prepare: prepareDirect, async commit(original) {
+    const latest = await prepareDirect();
+    if (siteBase(latest) !== siteBase(original)) throw new LoginError('站点配置已变更。');
+  } });
   const bindings = createBindings(store, io);
   const { usage, checkin: nativeCheckin, temporary } = createUsage(bindings, io);
   const routing = createRouting(bindings, temporary, providerId);
+  io.listed = routing.listed;
   if (!timer && input?.project?.id === "magpie") {
     timer = setInterval(() => { tick(paths); }, 60_000);
     timer.unref?.();
@@ -1472,11 +1505,11 @@ async function server(input, options = {}, slot = 0) {
     auth: {
       provider: providerId,
       icon: NEWAPI_ICON,
-      single: true,
+      single: false,
       same: sameAccount,
       importFrom: '旧版 NewAPI 站点清单或聚合账号（仅迁入可核验的本站身份）',
       import: store.importSites,
-      methods: loginMethods(store, io, site, providerId),
+      methods: [...loginMethods(store, io, site, providerId), direct],
       usage, checkin: nativeCheckin, loader: routing.loader,
     },
     provider: { id: providerId, models: routing.models },

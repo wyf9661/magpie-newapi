@@ -18,6 +18,17 @@ function fingerprint(context) {
   ])).digest('hex');
 }
 
+export async function fetchModelDocument(context, signal) {
+  const response = await fetch(`${baseOf(context)}/models`, {
+    method: 'GET', ...(context.site.proxy ? { proxy: context.site.proxy } : {}),
+    headers: { Accept: 'application/json', Authorization: `Bearer ${context.key}` },
+    signal, redirect: 'error',
+  });
+  const { data: doc } = await readDocument(response, signal, true);
+  if (doc?.success === false || doc?.error) throw unavailable();
+  return doc?.data ?? doc?.models ?? doc;
+}
+
 export function catalog(rows, context, providerId) {
   if (!Array.isArray(rows)) throw unavailable();
   const models = new Map();
@@ -25,7 +36,7 @@ export function catalog(rows, context, providerId) {
     const id = typeof row === 'string' ? row : row?.id;
     if (typeof id !== 'string' || !id || id.length > 256 || /[\s\p{Cc}\p{Cf}?#\\]/u.test(id) ||
         Object.hasOwn(Object.prototype, id) || /^(?:sk-|nap_|(?:plugin:)?newapi\/)/i.test(id) ||
-        (context.key && id.includes(context.key.slice(3))) || id.includes(context.site.accessToken)) continue;
+        (context.key && id.includes(context.key.slice(3))) || (context.site.accessToken && id.includes(context.site.accessToken))) continue;
     // Model IDs stay bare within this site's provider; no site URL or key
     // enters the model record, and the loader supplies this site's endpoint.
     models.set(id, { id, name: id, providerID: providerId, api: { id, npm: SDK }, status: 'active' });
@@ -39,11 +50,12 @@ export function createRouting(store, temporary, providerId) {
   const cache = new Map();
   let generation = 0;
   let sequence = 0;
-  let latestRead = 0;
+  const latestReads = new Map();
   function invalidate() {
     generation++;
     for (const entry of cache.values()) entry.request?.cancel();
     cache.clear();
+    latestReads.clear();
     store.invalidate?.();
   }
 
@@ -71,25 +83,20 @@ export function createRouting(store, temporary, providerId) {
     const previous = current(context);
     // File reads and quota requests can finish out of order. Older callers
     // may join their own binding, never evict or republish over a newer one.
+    const latestRead = latestReads.get(context.uid) ?? 0;
     const superseded = order < latestRead;
     if (!previous && superseded) return null;
-    latestRead = Math.max(latestRead, order);
+    latestReads.set(context.uid, Math.max(latestRead, order));
     if (previous && (!force || superseded) && Date.now() < previous.until) return previous.models;
     if (previous?.request) return previous.request.wait(signal);
     cache.get(context.uid)?.request?.cancel();
     const entry = { binding, until: 0 };
     const pending = flight(9000, async shared => {
-      const response = await fetch(`${baseOf(context)}/models`, {
-        method: 'GET', ...(context.site.proxy ? { proxy: context.site.proxy } : {}),
-        headers: { Accept: 'application/json', Authorization: `Bearer ${context.key}` },
-        signal: shared, redirect: 'error',
-      });
-      const { data: doc } = await readDocument(response, shared, true);
-      if (doc?.success === false || doc?.error) throw unavailable();
+      const rows = await fetchModelDocument(context, shared);
       shared.throwIfAborted();
       const latest = await store.resolve(auth, { signal: shared });
       if (!latest.routable || fingerprint(latest) !== binding || cache.get(context.uid) !== entry) throw unavailable();
-      return catalog(doc?.data ?? doc?.models ?? doc, latest, providerId);
+      return catalog(rows, latest, providerId);
     }, models => {
       if (cache.get(context.uid) !== entry) return;
       entry.models = models;

@@ -22,6 +22,7 @@
     "lifecycle.mjs",
     "lease.mjs",
     "accounts.mjs",
+    "direct.mjs",
     "login.mjs",
     "bindings.mjs",
     "routing.mjs",

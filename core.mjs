@@ -60,6 +60,18 @@ export function validateConfig(cfg) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('invalid configuration');
   const accounts = Array.isArray(cfg.accounts) ? cfg.accounts : [];
   if (!Array.isArray(cfg.accounts)) throw new Error('accounts must be an array');
+  if (cfg.directSites !== undefined && !Array.isArray(cfg.directSites)) throw new Error('invalid direct sites');
+  const directIds = new Set();
+  const directUrls = new Set();
+  for (const site of cfg.directSites ?? []) {
+    if (!site || typeof site !== 'object' || Object.keys(site).some(k => !['providerId', 'name', 'siteUrl'].includes(k)) ||
+        !/^[a-z0-9][a-z0-9-]{0,127}$/.test(assertProviderId(site.providerId)) || site.providerId === 'newapi-add' ||
+        typeof site.siteUrl !== 'string' || siteBase(site) !== site.siteUrl ||
+        typeof site.name !== 'string' || !site.name.trim() || site.name.length > 120 || /[\p{Cc}\p{Cf}]/u.test(site.name) ||
+        directIds.has(site.providerId) || directUrls.has(site.siteUrl)) throw new Error('invalid direct site');
+    directIds.add(site.providerId);
+    directUrls.add(site.siteUrl);
+  }
   if (cfg.schedule !== undefined) {
     if (!cfg.schedule || typeof cfg.schedule !== 'object' || Array.isArray(cfg.schedule)) throw new Error('invalid schedule');
     if (cfg.schedule.time !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(cfg.schedule.time))) throw new Error('invalid schedule time');
@@ -72,7 +84,7 @@ export function validateConfig(cfg) {
   for (const account of accounts) {
     if (!account || typeof account !== 'object' || Array.isArray(account)) throw new Error('invalid account');
     const pid = assertProviderId(account.providerId);
-    if (seen.has(pid)) throw new Error(`duplicate provider id: ${pid}`);
+    if (seen.has(pid) || directIds.has(pid) || directUrls.has(siteBase(account))) throw new Error(`duplicate provider id: ${pid}`);
     seen.add(pid);
     siteBase(account);
     if (account.checkinSite !== undefined && account.checkinSite !== null && account.checkinSite !== '') {

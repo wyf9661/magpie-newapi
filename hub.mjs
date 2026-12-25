@@ -177,13 +177,15 @@ export function createHub(io) {
       return list();
     });
   }
-  async function add(input, expectedRevision) {
+  async function add(input, expectedRevision, direct = false, signal) {
     // Capture only primitive fields before waiting for the shared lock. The
     // locked callback validates and uses this snapshot, never a caller-owned
     // mutable object.
     const snapshot = input && typeof input === 'object' && !Array.isArray(input) ? { ...input } : input;
     return mutate(async cfg => {
-      const site = validateAddInput({ ...snapshot });
+      signal?.throwIfAborted();
+      const site = direct ? snapshot : validateAddInput({ ...snapshot });
+      if (direct) validateConfig({ accounts: [], directSites: [site] });
       const existing = await readJson(paths.providers, null);
       if (io.findProvider(existing, site.providerId)) throw new Error('provider id conflicts with existing provider');
       const groupIds = new Set(idsIn(existing, 'groups'));
@@ -194,17 +196,20 @@ export function createHub(io) {
       if (Object.keys(saved).some(key => key === site.providerId || key.startsWith(site.providerId + '#'))) throw new Error('provider id conflicts with an existing login');
       const reserved = 'newapi-add';
       if (io.findProvider(existing, reserved) || groupIds.has(reserved) ||
-          cfg.accounts.some(a => a.providerId === reserved) ||
+          [...cfg.accounts, ...(cfg.directSites ?? [])].some(a => a.providerId === reserved) ||
           Object.keys(saved).some(key => key === reserved || key.startsWith(reserved + '#')) ||
           pluginItems(pluginDoc).some(item => pluginItemIds(item).includes(reserved) && !ownPluginSpec(item?.spec))) {
         throw new Error('reserved add-site slot is occupied');
       }
-      if (cfg.accounts.length >= 100) throw new Error('site slots full');
-      if (cfg.accounts.some(a => a.providerId === site.providerId)) throw new Error('duplicate provider id');
-      if (cfg.accounts.some(a => siteBase(a) === site.siteUrl && String(a.userId) === site.userId)) throw new Error('duplicate site identity');
-      cfg.accounts.push({ enabled: true, checkinEnabled: true, noticeEnabled: true, ...site, nativeProvider: true });
+      if (cfg.accounts.length + (cfg.directSites?.length ?? 0) >= 100) throw new Error('site slots full');
+      if ([...cfg.accounts, ...(cfg.directSites ?? [])].some(a => a.providerId === site.providerId)) throw new Error('duplicate provider id');
+      if ((cfg.directSites ?? []).some(a => a.siteUrl === site.siteUrl) || cfg.accounts.some(a => siteBase(a) === site.siteUrl)) throw new Error('duplicate site identity');
+      signal?.throwIfAborted();
+      if (direct) (cfg.directSites ??= []).push(site);
+      else cfg.accounts.push({ enabled: true, checkinEnabled: true, noticeEnabled: true, ...site, nativeProvider: true });
     }, expectedRevision);
   }
+  const addDirect = (site, signal) => add(site, undefined, true, signal);
   async function update(id, patch, expectedRevision) {
     assertProviderId(id);
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('invalid site patch');
@@ -486,5 +491,5 @@ export function createHub(io) {
     const account = cfg.accounts.find(a => a.providerId === id);
     return account ? { account, cfg } : null;
   }
-  return { list, add, update, remove, ensure, ensureLocked, reconcile, plan, pollProvidersLocked, notices, pollNotices, markNoticesRead, site };
+  return { list, add, addDirect, update, remove, ensure, ensureLocked, reconcile, plan, pollProvidersLocked, notices, pollNotices, markNoticesRead, site };
 }

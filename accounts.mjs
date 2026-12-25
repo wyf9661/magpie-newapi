@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { assertProviderId, checkinBase, siteBase, validateConfig } from './core.mjs';
+import { directBinding, isDirect } from './direct.mjs';
 import { accountLabel, accountText, siteLabel } from './presentation.mjs';
 
 export const LEGACY_PROVIDER = 'newapi';
@@ -30,8 +31,25 @@ export function modelKey(value, management) {
 }
 
 export function sameAccount(a, b) {
-  return !!a?.uid && a.uid === b?.uid && a?.metadata?.source === SOURCE && b?.metadata?.source === SOURCE &&
-    a?.metadata?.providerId === b?.metadata?.providerId;
+  // The uid is the identity: the site plus the panel user for managed
+  // accounts, the site plus the key for direct ones. A different provider ID
+  // keeps two accounts apart, except when one side is the unscoped legacy
+  // record for the aliased provider.
+  if (!a?.uid || a.uid !== b?.uid || a?.metadata?.source !== SOURCE || b?.metadata?.source !== SOURCE || isDirect(a) !== isDirect(b)) return false;
+  const pa = a.metadata.providerId, pb = b.metadata.providerId;
+  if (pa !== pb) {
+    const legacy = value => value == null || value === LEGACY_PROVIDER;
+    if (!legacy(pa) || !legacy(pb)) return false;
+  }
+  return true;
+}
+
+// Extra users share the site and transport policy, not credentials, token
+// choices, cookies, check-in overrides, or the configured user's identity.
+export function panelSite(site, userId) {
+  if (site.userId != null && String(site.userId) === String(userId)) return { ...site };
+  const { providerId, nativeProviderId, name, siteUrl, enabled, checkinEnabled, routeEnabled, proxy, quotaPerUsd, tempQuota, tempQuotaMinUsd } = site;
+  return { providerId, nativeProviderId, name, siteUrl, enabled, checkinEnabled, routeEnabled, proxy, quotaPerUsd, tempQuota, tempQuotaMinUsd, userId };
 }
 
 export function manualOnly(site) {
@@ -66,29 +84,37 @@ export function siteAssignments(sites, saved = {}) {
     if (byUid.has(uid)) throw new Error('duplicate site identity');
     byUid.set(uid, site);
   }
-  const legacy = Object.entries(saved).filter(([key]) => key === LEGACY_PROVIDER || key.startsWith(LEGACY_PROVIDER + '#'));
-  if (legacy.some(([, value]) => value?.metadata?.source !== SOURCE)) throw new Error('legacy provider binding conflict');
-  if (legacy.length > 1) throw new Error('ambiguous legacy provider accounts');
-  let aliasUid = null;
-  if (legacy.length === 1) {
-    const [key, value] = legacy[0];
-    let metadataUid;
-    try { metadataUid = identity(value.metadata).uid; } catch { throw new Error('invalid legacy provider identity'); }
-    if (value.uid !== metadataUid || (value.metadata.reference === true && value.access !== `local:${metadataUid}`)) {
-      throw new Error('legacy provider identity conflict');
+  const legacy = recordsFor(saved, LEGACY_PROVIDER);
+  // One configured site may hold several identities under the alias: a second
+  // panel account or a second direct key of the same site is a separate
+  // account, not an ambiguous binding. What must stay unique is the site.
+  let aliasSite = null;
+  for (const value of legacy) {
+    const m = value?.metadata;
+    if (m?.source !== SOURCE || (m.providerId != null && m.providerId !== LEGACY_PROVIDER)) throw new Error('legacy provider binding conflict');
+    let site;
+    if (isDirect(value) || m.kind === 'managed') {
+      site = sites.find(a => a.providerId === m.legacyId && siteBase(a) === m.siteUrl);
+      if (!site) throw new Error('legacy provider site is not uniquely configured');
+      const anchor = { ...site, nativeProviderId: LEGACY_PROVIDER };
+      if (isDirect(value)) directBinding(value, anchor);
+      else if (identity(m).uid !== value.uid || m.reference !== false || !modelKey(m.modelKey, value.access)) throw new Error('legacy provider identity conflict');
+    } else {
+      let uid;
+      try { uid = identity(m).uid; } catch { throw new Error('invalid legacy provider identity'); }
+      if (value.uid !== uid || (m.reference === true && value.access !== `local:${uid}`)) throw new Error('legacy provider identity conflict');
+      site = byUid.get(uid);
+      if (!site || (m.legacyId && m.legacyId !== site.providerId)) throw new Error('legacy provider site is not uniquely configured');
     }
-    const site = byUid.get(metadataUid);
-    if (!site || (value.metadata.legacyId && value.metadata.legacyId !== site.providerId)) {
-      throw new Error('legacy provider site is not uniquely configured');
-    }
-    aliasUid = metadataUid;
+    if (aliasSite && aliasSite.providerId !== site.providerId) throw new Error('ambiguous legacy provider accounts');
+    aliasSite = site;
   }
-  const assigned = sites.map(site => ({ ...site, nativeProviderId: identity(site).uid === aliasUid ? LEGACY_PROVIDER : site.providerId }));
+  const assigned = sites.map(site => ({ ...site, nativeProviderId: aliasSite && site.providerId === aliasSite.providerId ? LEGACY_PROVIDER : site.providerId }));
   if (new Set(assigned.map(siteProviderId)).size !== assigned.length) throw new Error('site provider ID conflict');
   return assigned;
 }
 
-export function signInRecord(site, { key, tokenId, legacyId, reference = false } = {}) {
+export function signInRecord(site, { key, tokenId, legacyId, reference = false, managed = false } = {}) {
   const { uid } = identity(site);
   const accountId = accountLabel(site);
   const provider = siteProviderId(site);
@@ -100,6 +126,7 @@ export function signInRecord(site, { key, tokenId, legacyId, reference = false }
   const siteName = accountText(site.name, 120);
   if (siteName) metadata.siteName = siteName;
   if (typeof site.group === 'string' && site.group.trim()) metadata.plan = site.group.trim();
+  if (managed) metadata.kind = 'managed';
   if (legacyId) metadata.legacyId = assertProviderId(legacyId);
   if (tokenId != null) metadata.tokenId = String(tokenId);
   if (key != null) {
@@ -111,6 +138,8 @@ export function signInRecord(site, { key, tokenId, legacyId, reference = false }
     access: reference ? `local:${uid}` : site.accessToken, metadata };
 }
 
+const recordsFor = (saved, providerId) => Object.entries(saved).filter(([key]) => key === providerId || key.startsWith(providerId + '#')).map(([, value]) => value);
+
 export function accountStore(paths, readJson, expectedProviderId, requireSaved = false) {
   async function config() {
     const cfg = await readJson(paths.accounts, { accounts: [] });
@@ -118,79 +147,79 @@ export function accountStore(paths, readJson, expectedProviderId, requireSaved =
     return cfg;
   }
 
-  async function resolve(auth) {
-    const m = auth?.metadata;
-    if (m?.source !== SOURCE || identity(m).uid !== auth.uid || typeof m.reference !== 'boolean') {
-      throw new Error('invalid NewAPI account');
-    }
-    const cfg = await config();
-    const legacy = existing(cfg, auth.uid);
-    const saved = paths.auth ? await readJson(paths.auth, {}) : {};
-    const assigned = legacy && siteAssignments(cfg.accounts, saved).find(a => identity(a).uid === auth.uid);
-    const providerId = assigned && siteProviderId(assigned);
-    const oldUnscoped = m.providerId == null && providerId === LEGACY_PROVIDER;
-    // A retained loader can outlive logout. Standalone callers need not use a
-    // host store, but once bound to one they cannot fall back to stale inputs.
-    const records = Object.entries(saved).filter(([id]) => id === providerId || id.startsWith(providerId + '#'));
-    if (records.length) requireSaved = true;
-    if (requireSaved) {
-      const record = records[0]?.[1];
-      if (records.length !== 1 || record?.uid !== auth.uid || record.access !== auth.access ||
-          identity(record.metadata).uid !== auth.uid ||
-          ['source', 'providerId', 'legacyId', 'reference', 'modelKey', 'tokenId'].some(k => record.metadata[k] !== m[k])) {
-        throw new Error('login changed');
-      }
-    }
-    if (!legacy || !assigned || (m.providerId !== providerId && !oldUnscoped) ||
-        (expectedProviderId && providerId !== expectedProviderId) ||
-        (m.legacyId && legacy.providerId !== m.legacyId) ||
-        (m.reference && (!m.legacyId || auth.access !== `local:${auth.uid}`))) {
+  async function currentSite(fixed, cfg, saved, allowDisabled = false) {
+    cfg ??= await config();
+    saved ??= paths.auth ? await readJson(paths.auth, {}) : {};
+    const providerId = expectedProviderId ?? siteProviderId(fixed);
+    const latest = [...siteAssignments(cfg.accounts, saved), ...(cfg.directSites ?? [])].find(a => siteProviderId(a) === providerId);
+    if (!latest || siteBase(latest) !== siteBase(fixed) || (!allowDisabled && (cfg.enabled === false || cfg.dryRun || latest.enabled === false))) {
       throw new Error('site binding changed');
     }
-    const site = { ...assigned, siteUrl: siteBase(m), userId: String(m.userId),
-      name: accountText(m.siteName, 120) || legacy.name || siteLabel(legacy),
-      username: accountText(m.username || m.email || legacy.username || legacy.email),
-      email: accountText(m.email || legacy.email),
-      group: accountText(m.plan || legacy.group),
+    return latest;
+  }
+
+  async function resolve(auth) {
+    const m = auth?.metadata;
+    if (isDirect(auth)) {
+      const cfg = await config();
+      const saved = paths.auth ? await readJson(paths.auth, {}) : {};
+      const current = await currentSite(m, cfg, saved, true);
+      const key = directBinding(auth, current);
+      const providerId = siteProviderId(current);
+      const records = recordsFor(saved, providerId);
+      if (records.length) requireSaved = true;
+      if (requireSaved && !records.some(value => value.uid === auth.uid && directBinding(value, current) === key)) throw new Error('login changed');
+      const enabled = cfg.enabled !== false && !cfg.dryRun && current.enabled !== false;
+      return { cfg, site: { providerId, siteUrl: siteBase(current), proxy: current.proxy, routeEnabled: current.routeEnabled },
+        uid: auth.uid, direct: true, label: accountText(auth.accountId, 120), enabled, key,
+        routable: enabled && current.routeEnabled !== false, checkable: false };
+    }
+    if (m?.source !== SOURCE || identity(m).uid !== auth.uid || typeof m.reference !== 'boolean') throw new Error('invalid NewAPI account');
+    const cfg = await config();
+    const saved = paths.auth ? await readJson(paths.auth, {}) : {};
+    const managed = m.kind === 'managed';
+    const legacy = managed ? null : existing(cfg, auth.uid);
+    const assigned = await currentSite({ ...m, providerId: m.providerId ?? LEGACY_PROVIDER }, cfg, saved, true);
+    const providerId = siteProviderId(assigned);
+    const oldUnscoped = m.providerId == null && providerId === LEGACY_PROVIDER;
+    if ((m.providerId !== providerId && !oldUnscoped) || (m.legacyId && assigned.providerId !== m.legacyId) ||
+        (managed ? (!m.legacyId || m.reference) : (!legacy || legacy.providerId !== assigned.providerId)) ||
+        (m.reference && (!m.legacyId || auth.access !== `local:${auth.uid}`))) throw new Error('site binding changed');
+    // A retained loader may outlive logout. Match only this UID, not its
+    // siblings; stale auth copies cannot borrow a fresh sibling's credentials.
+    const records = recordsFor(saved, providerId);
+    if (records.length) requireSaved = true;
+    if (requireSaved) {
+      const matches = records.filter(record => record?.uid === auth.uid);
+      const record = matches[0];
+      if (matches.length !== 1 || record.access !== auth.access || identity(record.metadata).uid !== auth.uid ||
+          ['kind', 'source', 'providerId', 'legacyId', 'reference', 'modelKey', 'tokenId'].some(k => record.metadata[k] !== m[k])) throw new Error('login changed');
+    }
+    const policy = panelSite(assigned, m.userId);
+    const site = { ...policy, siteUrl: siteBase(m), userId: String(m.userId),
+      name: accountText(m.siteName, 120) || assigned.name || siteLabel(assigned),
+      username: accountText(m.username || m.email || policy.username || policy.email),
+      email: accountText(m.email || policy.email),
+      group: accountText(m.plan || policy.group),
       accessToken: m.reference ? legacy.accessToken : auth.access };
     validateConfig({ accounts: [site] });
     const key = m.reference ? null : modelKey(m.modelKey, site.accessToken);
     const enabled = cfg.enabled !== false && !cfg.dryRun && site.enabled !== false;
     return { cfg, site, uid: auth.uid, tokenId: m.tokenId, reference: m.reference, enabled, key, routable: !!key && enabled && site.routeEnabled !== false,
-      checkable: enabled && !manualOnly(site) };
+      checkable: enabled && !manualOnly(site), ledgerKey: managed ? `${assigned.providerId}#${auth.uid}` : assigned.providerId };
   }
 
-  async function previousTokenId(uid, providerId) {
-    if (!paths.auth) return undefined;
-    const cfg = await config();
-    const saved = await readJson(paths.auth, {});
-    const assigned = siteAssignments(cfg.accounts, saved).find(site => identity(site).uid === uid);
-    if (!assigned || siteProviderId(assigned) !== providerId) return undefined;
-    const matches = Object.entries(saved).filter(([key, value]) => {
-      if (!(key === providerId || key.startsWith(providerId + '#')) || value?.metadata?.source !== SOURCE) return false;
-      if (value.metadata.providerId !== providerId && !(providerId === LEGACY_PROVIDER && value.metadata.providerId == null)) return false;
-      try { return value.uid === uid && identity(value.metadata).uid === uid; } catch { return false; }
-    });
-    return matches.length === 1 && typeof matches[0][1]?.metadata?.tokenId === 'string'
-      ? matches[0][1].metadata.tokenId : undefined;
-  }
-
-  async function previousIdentity(uid, providerId) {
+  async function previous(uid, providerId, assigned) {
     if (!paths.auth) return {};
     const saved = await readJson(paths.auth, {});
-    const matches = Object.entries(saved).filter(([key, value]) => {
-      if (!(key === providerId || key.startsWith(providerId + '#')) || value?.metadata?.source !== SOURCE) return false;
-      const metadata = value.metadata;
-      const oldUnscoped = providerId === LEGACY_PROVIDER && metadata.providerId == null;
-      if (metadata.providerId !== providerId && !oldUnscoped) return false;
-      try { return value.uid === uid && identity(metadata).uid === uid; } catch { return false; }
+    const matches = recordsFor(saved, providerId).filter(a => {
+      const m = a?.metadata;
+      if (a?.uid !== uid || m?.source !== SOURCE || isDirect(a) || (m.legacyId && m.legacyId !== assigned?.providerId)) return false;
+      if (m.providerId !== providerId && !(providerId === LEGACY_PROVIDER && m.providerId == null)) return false;
+      try { return identity(m).uid === uid; } catch { return false; }
     });
-    const metadata = matches.length === 1 && matches[0][1]?.metadata;
-    return metadata ? {
-      username: accountText(metadata.username),
-      email: accountText(metadata.email),
-      plan: accountText(metadata.plan),
-    } : {};
+    if (matches.length > 1) throw new Error('ambiguous account binding');
+    return matches[0]?.metadata ?? {};
   }
 
   // Accept only the exact, locally generated manifest. Never accept a file's
@@ -219,5 +248,5 @@ export function accountStore(paths, readJson, expectedProviderId, requireSaved =
     }
   }
 
-  return { resolve, importSites, config, previousTokenId, previousIdentity, legacy: async uid => existing(await config(), uid) };
+  return { resolve, importSites, config, site: currentSite, previous };
 }

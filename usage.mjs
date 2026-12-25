@@ -1,4 +1,5 @@
 import { accountDay, summarizeBonus, summarizeGrants } from './core.mjs';
+import { DIRECT_LABEL } from './direct.mjs';
 import { catalog } from './routing.mjs';
 import { accountLabel as presentationAccountLabel, accountText } from './presentation.mjs';
 
@@ -16,7 +17,7 @@ function quota(payload) {
 async function modelText(io, context, provider, signal) {
   const { site, key } = context;
   if (site.routeEnabled === false) return '路由已关闭';
-  let ids = Object.keys(provider?.models ?? {});
+  let ids = io.listed ? [...(io.listed(context)?.keys() ?? [])] : Object.keys(provider?.models ?? {});
   if (!key) {
     // Site access and token permissions differ. This read-only directory is
     // never offered for inference, even if the host merges other accounts.
@@ -34,7 +35,7 @@ async function modelText(io, context, provider, signal) {
 export function createUsage(store, io) {
   const status = (c, signal) => io.checkinStatus(c.site, accountDay(c.site, c.cfg), signal);
   async function temporary(c, signal) {
-    if (!c.enabled) return null;
+    if (!c.enabled || c.direct) return null;
     return quota((await status(c, signal)).payload);
   }
 
@@ -47,6 +48,11 @@ export function createUsage(store, io) {
     } catch { return { user: '', plan: '', windows: [], error: '账号绑定已变更，请重新登录' }; }
     const { site, cfg, enabled } = context;
     const windows = [];
+    if (context.direct) {
+      const ids = [...(io.listed?.(context)?.keys() ?? [])];
+      windows.push(row('模型', ids.length ? `${ids.length} 个 · ${ids.slice(0, 3).join('、').slice(0, 100)}` : '按此 Key 的模型目录路由'));
+      return { user: context.label || DIRECT_LABEL, plan: DIRECT_LABEL, balance: '直连 Key 不查询面板余额', windows };
+    }
     const card = { user: presentationAccountLabel(site), plan: site.group || auth.metadata?.plan || '', windows };
     if (!enabled) return { ...card, error: cfg.dryRun ? '试运行，未查询站点' : '账号已停用' };
     const balance = await io.fetchBalance(site, signal).catch(() => null);
@@ -83,6 +89,7 @@ export function createUsage(store, io) {
     try {
       const current = async () => store.resolve(await getAuth());
       const c = await current();
+      if (c.direct) return { outcome: 'inactive', message: 'API Key 直连不参与签到' };
       if (!c.checkable) return inactive;
       const result = await io.claim(c.site.providerId, async () => {
         const again = await current();

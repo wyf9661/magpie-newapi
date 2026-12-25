@@ -92,7 +92,7 @@ try {
   const before = rowsBefore.find(p => p.id === provider);
   assert.ok(before.signedIn);
   assert.match(before.name, /Caroline Site/);
-  assert.equal(before.single, true);
+  assert.equal(before.single, false);
   assert.equal(before.accounts.length, 1);
   assert.deepEqual(before.models.map(m => m.id).sort(), ['only-a', 'shared']);
   const legacySnapshot = await readFile(paths.providers, 'utf8');
@@ -116,7 +116,7 @@ try {
   assert.ok(!JSON.stringify(saved).includes('fixture-'));
   assert.deepEqual(await io.readJson(paths.accounts), { ...cfg, dryRun: false });
   console.log('Host: 19 independent provider IDs; Caroline legacy route ID retained; import skipped existing login.');
-  assert.deepEqual(before.methods.map(m => m.type), ['oauth', 'oauth']);
+  assert.deepEqual(before.methods.map(m => m.type), ['oauth', 'oauth', 'api']);
   const pass = 'ephemeral-local-only';
   async function login(providerId, method, inputs) {
     const start = await rpc('authorize', { provider: providerId, account: 'new', method, inputs });
