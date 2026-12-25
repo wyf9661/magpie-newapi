@@ -148,6 +148,9 @@ test('configuration validates identifiers, booleans, credentials and timezones',
   assert.doesNotThrow(() => api.validateConfig({ accounts: [{ ...account, checkinSite: 'https://checkin.example' }] }));
   assert.doesNotThrow(() => api.validateConfig({ accounts: [{ ...account, accessToken: 'nap_fixture-token' }] }));
   assert.throws(() => api.validateConfig({ accounts: [{ ...account, apiKey: 'nap_management-token' }] }));
+  assert.throws(() => api.validateConfig({ accounts: [{ ...account, apiKey: 'sk-' + 'nap_' + 'management-token' }] }));
+  assert.throws(() => api.validateConfig({ accounts: [{ ...account, apiKey: 'sk-' + 'sk-' + 'double-token' }] }));
+  assert.throws(() => api.validateConfig({ accounts: [{ ...account, apiKey: 'sk-' + account.accessToken }] }));
   assert.doesNotThrow(() => api.validateConfig({ accounts: [{ ...account, apiKey: 'sk_fixture-inference-key' }] }));
 });
 

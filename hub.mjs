@@ -1,21 +1,14 @@
 import { pollNotices as runNotices } from './notices.mjs';
-import { mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
-import { accountDay, assertProviderId, checkinBase, noticeKey, siteBase, validateConfig } from './core.mjs';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { accountDay, assertProviderId, checkinBase, modelKey, noticeKey, siteBase, validateConfig } from './core.mjs';
 import { manualOnly, siteAssignments, siteProviderId, SOURCE } from './accounts.mjs';
 import { ownedEnabledTokens, validAT } from './login.mjs';
 
 const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'checkinSite', 'checkinFormat', 'checkinCookie', 'checkinUsername', 'checkinPassword', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
 const SITE_FIELDS = new Set(['providerId', 'siteUrl', 'userId', ...EDITABLE]);
 const has = (o, key) => Object.hasOwn(o ?? {}, key);
-const cleanKey = key => {
-  if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{8,512}$/.test(key) || /^nap_/i.test(key) || key.includes('*')) return null;
-  const normalized = key.startsWith('sk-') ? key : `sk-${key}`;
-  return /^[A-Za-z0-9_-]{8,512}$/.test(normalized) ? normalized : null;
-};
 const DIRECT_EDITABLE = new Set(['name', 'enabled', 'routeEnabled', 'proxy']);
-const normalizedSiteKey = value => cleanKey(value) || (typeof value === 'string' && /^nap_[^\s]{1,4096}$/i.test(value) ? value : null);
 const magpieId = value => /^[a-z0-9][a-z0-9-]{0,127}$/.test(String(value ?? ''));
 const OWN_PLUGIN_SPEC = /^github:wyf9661\/magpie-newapi(?:-checkin)?(?:#[A-Za-z0-9._/-]+)?$/i;
 export const ownPluginSpec = spec => OWN_PLUGIN_SPEC.test(String(spec ?? ''));
@@ -116,60 +109,33 @@ export function assertBinding(provider, account) {
   if (user !== undefined && String(user) !== String(account.userId)) throw new Error('provider identity conflict');
 }
 
-async function lockAuthStore(path) {
-  const lock = path + '.lock';
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const started = Date.now();
-  for (;;) {
-    try {
-      const handle = await open(lock, 'wx', 0o600);
-      await handle.close();
-      return async () => { await unlink(lock).catch(() => {}); };
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+// Read-only preflight: removal never edits the host-owned auth store. Any
+// sign-in bound to the site by provider ID, account prefix, metadata provider
+// or site URL blocks removal until the user signs it out in Magpie.
+async function siteAuthKeys(paths, site) {
+  if (!paths.auth) return [];
+  let raw;
+  try { raw = await readFile(paths.auth, 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  let all;
+  try { all = JSON.parse(raw); } catch { throw new Error('plugin auth store unreadable'); }
+  if (!all || typeof all !== 'object' || Array.isArray(all)) throw new Error('plugin auth store unreadable');
+  const url = siteBase(site);
+  const ids = new Set([site.providerId, siteProviderId(site)].filter(Boolean));
+  return Object.keys(all).filter(key => {
+    if ([...ids].some(id => key === id || key.startsWith(id + '#'))) return true;
+    const m = all[key]?.metadata;
+    if (m?.source !== SOURCE) return false;
+    if (m.providerId && ids.has(m.providerId)) return true;
+    if (m.legacyId && ids.has(m.legacyId)) return true;
+    if (m.siteUrl) {
+      try { if (siteBase({ siteUrl: m.siteUrl }) === url) return true; } catch { /* invalid binding */ }
     }
-    try {
-      const info = await stat(lock);
-      if (Date.now() - info.mtimeMs > 10000) await unlink(lock).catch(() => {});
-    } catch { /* lock went away */ }
-    if (Date.now() - started > 20000) throw new Error('auth store busy');
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
+    return false;
+  });
 }
 
-// Removing a site target also clears the host sign-ins bound to that site;
-// otherwise plugin-auth.json keeps orphaned accounts with no site config.
-async function removeSiteAuth(paths, site) {
-  if (!paths.auth) return [];
-  const unlock = await lockAuthStore(paths.auth);
-  try {
-    let raw;
-    try { raw = await readFile(paths.auth, 'utf8'); }
-    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-    let all;
-    try { all = JSON.parse(raw); } catch { throw new Error('plugin auth store unreadable'); }
-    if (!all || typeof all !== 'object' || Array.isArray(all)) throw new Error('plugin auth store unreadable');
-    const url = siteBase(site);
-    const ids = new Set([site.providerId, siteProviderId(site)].filter(Boolean));
-    const keys = Object.keys(all).filter(key => {
-      const m = all[key]?.metadata;
-      if (m?.source !== SOURCE) return false;
-      if (m.siteUrl) {
-        try { if (siteBase({ siteUrl: m.siteUrl }) === url) return true; } catch { /* invalid binding */ }
-      }
-      return [...ids].some(id => key === id || key.startsWith(id + '#'));
-    });
-    if (!keys.length) return [];
-    for (const key of keys) delete all[key];
-    const tmp = `${paths.auth}.${randomUUID()}.tmp`;
-    const handle = await open(tmp, 'w', 0o600);
-    try { await handle.writeFile(JSON.stringify(all, null, 2) + '\n'); await handle.sync(); }
-    finally { await handle.close(); }
-    try { await rename(tmp, paths.auth); }
-    catch (error) { await unlink(tmp).catch(() => {}); throw error; }
-    return keys;
-  } finally { await unlock(); }
-}
+const signOutFirst = () => new Error('site has host sign-ins; sign out those accounts in Magpie before removing the site');
 
 export function createHub(io) {
   const { paths, readJson, writeJsonAtomic, acquireLease, releaseLease, runMagpie, siteJson, fetchBalance, listTokens, revealKeys } = io;
@@ -234,13 +200,15 @@ export function createHub(io) {
     if (!lease) throw new Error('busy: scheduler or configuration update in progress');
     try { return await operation(); } finally { await releaseLease(lease); }
   }
-  async function mutate(change, expectedRevision) {
+  async function mutate(change, expectedRevision, afterWrite) {
     return locked(async () => {
       if (expectedRevision && expectedRevision !== await revision()) throw new Error('configuration revision conflict');
       const cfg = await config();
-      await change(cfg);
+      const before = afterWrite ? structuredClone(cfg) : null;
+      const result = await change(cfg);
       validateConfig(cfg);
       await writeJsonAtomic(paths.accounts, cfg);
+      if (afterWrite) await afterWrite(before, result);
       return list();
     });
   }
@@ -342,6 +310,7 @@ export function createHub(io) {
       const direct = (cfg.directSites ?? []).find(a => a.providerId === id);
       if (!account && !direct) throw new Error('unknown site');
       const target = account ?? direct;
+      if ((await siteAuthKeys(paths, target)).length) throw signOutFirst();
       if (account) {
         cfg.accounts = cfg.accounts.filter(a => a.providerId !== id);
         // This unregisters the management account only. A native provider, its
@@ -350,11 +319,17 @@ export function createHub(io) {
         cfg.directSites = cfg.directSites.filter(a => a.providerId !== id);
         if (!cfg.directSites.length) delete cfg.directSites;
       }
-      // Remove the host sign-ins bound to the deleted site target; otherwise
-      // plugin-auth.json keeps orphaned accounts with no configuration entry.
       validateConfig(cfg);
-      await removeSiteAuth(paths, target);
-    }, expectedRevision);
+      return target;
+    }, expectedRevision, async (before, target) => {
+      // A host sign-in can save auth after the preflight read. Fail closed and
+      // restore the previous config instead of declaring the site removed; this
+      // is a best-effort check, not a cross-file transaction.
+      if ((await siteAuthKeys(paths, target)).length) {
+        await writeJsonAtomic(paths.accounts, before);
+        throw new Error('site removal raced with a host sign-in; sign out those accounts in Magpie before removing the site');
+      }
+    });
   }
   async function managedDoc() { return (await readJson(registry, { sites: {} })) ?? { sites: {} }; }
   async function saveManaged(doc) { await writeJsonAtomic(registry, doc); }
@@ -365,7 +340,7 @@ export function createHub(io) {
   }
   async function saveKey(id, key) {
     await io.setProviderKey(id, key);
-    const saved = (await runMagpie(['provider', 'keys', id])).split(/\r?\n/).map(x => cleanKey(x.trim()));
+    const saved = (await runMagpie(['provider', 'keys', id])).split(/\r?\n/).map(x => modelKey(x.trim()));
     if (!saved.includes(key)) throw new Error('provider key readback mismatch');
   }
   async function refreshModels(id) {
@@ -388,10 +363,10 @@ export function createHub(io) {
     const identity = await fetchBalance(account);
     if (String(identity.id) !== String(account.userId)) return { action: 'conflict', code: 'identity' };
     const currentKeyText = typeof provider?.key === 'string' ? provider.key.trim() : '';
-    const currentKey = cleanKey(currentKeyText);
+    const currentKey = modelKey(currentKeyText);
     if (currentKeyText && !currentKey) return { action: 'conflict', code: 'existing-key-unreadable' };
     const explicitKey = account.apiKey != null && account.apiKey !== '';
-    let key = cleanKey(account.apiKey);
+    let key = modelKey(account.apiKey, account.accessToken);
     if (explicitKey && !key) return { action: 'conflict', code: 'explicit-key-invalid' };
     let enabledCount = 0;
     if (!key) {
@@ -409,14 +384,14 @@ export function createHub(io) {
       }
       const keys = await revealKeys(account, selected.map(t => t.id));
       if (currentKey && account.tokenId === undefined) {
-        const matches = selected.filter(t => cleanKey(keys.get(String(t.id))) === currentKey);
+        const matches = selected.filter(t => modelKey(keys.get(String(t.id))) === currentKey);
         if (matches.length !== 1) return { action: 'conflict', code: 'existing-key-not-bound-to-unique-owned-token', enabledTokens: enabledCount };
         key = currentKey;
       } else if (selected.length === 1 && keys.has(String(selected[0].id))) {
-        key = cleanKey(keys.get(String(selected[0].id)));
+        key = modelKey(keys.get(String(selected[0].id)));
       }
     }
-    if (!key || key === cleanKey(account.accessToken)) return { action: 'needs-key', code: 'ambiguous-or-unavailable', enabledTokens: enabledCount };
+    if (!key || key === modelKey(account.accessToken)) return { action: 'needs-key', code: 'ambiguous-or-unavailable', enabledTokens: enabledCount };
     if (currentKey && currentKey !== key) return { action: 'conflict', code: 'refusing-to-rebind-existing-provider-key', enabledTokens: enabledCount };
     return { action: provider ? 'sync' : 'create', key, provider, needsKeyWrite: !currentKey };
   }

@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
-import { assertProviderId, checkinBase, siteBase, validateConfig } from './core.mjs';
+import { assertProviderId, checkinBase, modelKey, siteBase, validateConfig } from './core.mjs';
 import { directBinding, isDirect } from './direct.mjs';
 import { accountLabel, accountText, siteLabel } from './presentation.mjs';
+
+export { modelKey };
 
 export const LEGACY_PROVIDER = 'newapi';
 export const SOURCE = 'newapi-checkin';
@@ -21,16 +23,6 @@ export function identity(site) {
   const url = new URL(base);
   const suffix = url.pathname === '/' ? '' : ` · ${uid.slice(0, 10)}`;
   return { uid, accountId: `${url.host}${suffix} · ${id}` };
-}
-
-export function modelKey(value, management) {
-  if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{8,512}$/.test(value)) return null;
-  const raw = value.replace(/^sk-/, '');
-  if (!raw || /^(?:sk-|nap_)/i.test(raw) || raw === management?.replace(/^sk-/, '')) return null;
-  const key = `sk-${raw}`;
-  // Normalization must be idempotent: the stored key is parsed again on
-  // every resolve, so the prefixed form has to stay inside the same bound.
-  return /^[a-zA-Z0-9_-]{8,512}$/.test(key) ? key : null;
 }
 
 export function sameAccount(a, b) {

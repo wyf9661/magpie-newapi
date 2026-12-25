@@ -9,6 +9,16 @@ export function assertProviderId(value) {
   return String(value);
 }
 
+// A model key is either bare or sk- prefixed. Normalization is idempotent:
+// the stored sk- form must stay inside the same alphabet and length bound.
+export function modelKey(value, management) {
+  if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{8,512}$/.test(value)) return null;
+  const raw = value.replace(/^sk-/, '');
+  if (!raw || /^(?:sk-|nap_)/i.test(raw) || raw === management?.replace(/^sk-/, '')) return null;
+  const key = `sk-${raw}`;
+  return /^[a-zA-Z0-9_-]{8,512}$/.test(key) ? key : null;
+}
+
 function validTimeZone(value, label) {
   try { new Intl.DateTimeFormat('en-CA', { timeZone: value }).format(new Date(0)); }
   catch { throw new Error(`invalid ${label}`); }
@@ -132,7 +142,7 @@ export function validateConfig(cfg, { allowMissingCheckinCredentials = false } =
     if (!USER_ID_RE.test(String(account.userId ?? ''))) throw new Error(`invalid user id for ${pid}`);
     if (typeof account.accessToken !== 'string' || !TOKEN_RE.test(account.accessToken)) throw new Error(`invalid access token for ${pid}`);
     if (account.apiKey !== undefined && account.apiKey !== null && account.apiKey !== ''
-      && (typeof account.apiKey !== 'string' || !TOKEN_RE.test(account.apiKey) || /^nap_/i.test(account.apiKey))) throw new Error(`invalid API key for ${pid}`);
+      && !modelKey(account.apiKey, account.accessToken)) throw new Error(`invalid API key for ${pid}`);
     if (account.tokenId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(String(account.tokenId))) throw new Error(`invalid token id for ${pid}`);
     for (const key of ['enabled', 'checkinEnabled', 'routeEnabled', 'tempQuota', 'noticeEnabled']) {
       if (account[key] !== undefined && typeof account[key] !== 'boolean') throw new Error(`invalid ${key} for ${pid}`);

@@ -170,7 +170,7 @@ test('add uses an immutable snapshot while waiting for the configuration lease',
   assert.equal((await api.readJson(paths.accounts)).accounts[0].accessToken, sample.accessToken);
 });
 
-test('config-only direct sites support list, update, ensure and removal with auth cleanup', async t => {
+test('config-only direct sites support list, update, ensure and removal only after host sign-ins are gone', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'newapi-hub-direct-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const paths = api.pathsOf(directory);
@@ -208,6 +208,11 @@ test('config-only direct sites support list, update, ensure and removal with aut
   assert.equal(updated.sites.find(s => s.providerId === 'directly').name, 'Renamed');
   await assert.rejects(() => hub.update('directly', { checkinEnabled: false }, updated.revision), /direct site/);
   await assert.rejects(() => hub.update('directly', { siteUrl: 'https://other.example' }, updated.revision), /rebind/);
+  await assert.rejects(() => hub.remove('directly', updated.revision), /sign out/i);
+  saved = await api.readJson(paths.accounts);
+  assert.equal(saved.directSites.length, 1);
+  assert.deepEqual(Object.keys(await api.readJson(paths.auth)).sort(), ['directly', 'directly#two', 'other']);
+  await api.writeJsonAtomic(paths.auth, { other: { type: 'api', key: 'other' } });
   const removed = await hub.remove('directly', updated.revision);
   saved = await api.readJson(paths.accounts);
   assert.equal(saved.directSites, undefined);
@@ -215,29 +220,89 @@ test('config-only direct sites support list, update, ensure and removal with aut
   assert.deepEqual(Object.keys(await api.readJson(paths.auth)), ['other']);
 });
 
-test('removing an account site clears its bound host sign-ins including the legacy alias', async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'newapi-hub-remove-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const paths = api.pathsOf(directory);
-  const site = { ...sample, providerId: 'caroline', siteUrl: 'https://caroline.example' };
-  const uid = api.identity(site).uid;
-  await api.writeJsonAtomic(paths.accounts, { accounts: [site] });
-  await api.writeJsonAtomic(paths.providers, { providers: [] });
-  await api.writeJsonAtomic(paths.auth, {
-    newapi: { type: 'oauth', refresh: '', expires: 0, access: site.accessToken, uid,
-      metadata: { source: 'newapi-checkin', siteUrl: site.siteUrl, userId: site.userId,
-        reference: false, legacyId: site.providerId, modelKey: 'sk-fixture-inference-key' } },
-    'newapi#extra': { type: 'oauth', refresh: '', expires: 0, access: 'other-at', uid: 'other-uid',
-      metadata: { source: 'newapi-checkin', providerId: 'newapi', siteUrl: site.siteUrl, userId: '420',
-        kind: 'managed', legacyId: site.providerId, reference: false, modelKey: 'sk-fixture-inference-key' } },
-    other: { type: 'api', key: 'other' },
-  });
-  const hub = createHub({ ...api, paths });
+test('site removal refuses provider-id, prefix, site-bound and legacy-alias host auth', async t => {
+  const directSite = { providerId: 'solo', name: 'Solo', siteUrl: 'https://solo.example' };
+  const directAuth = (key, metadata) => ({ type: 'oauth', refresh: '', expires: 0, access: 'sk-' + key, uid: 'uid-' + key,
+    metadata: { source: 'newapi-checkin', providerId: 'solo', siteUrl: 'https://solo.example', kind: 'direct', ...metadata } });
+  const legacySite = { ...sample, providerId: 'caroline', siteUrl: 'https://caroline.example' };
+  const legacyUid = api.identity(legacySite).uid;
+  const cases = [
+    { name: 'provider id', site: directSite, direct: true, auth: { solo: directAuth('solo') } },
+    { name: 'provider id without plugin metadata', site: directSite, direct: true, auth: { solo: { type: 'api', key: 'foreign' } } },
+    { name: 'provider prefix', site: directSite, direct: true, auth: { 'solo#two': directAuth('two') } },
+    { name: 'site URL binding', site: directSite, direct: true, auth: { foreign: directAuth('foreign', { providerId: 'foreign' }) } },
+    { name: 'legacy alias', site: legacySite, direct: false, auth: {
+      newapi: { type: 'oauth', refresh: '', expires: 0, access: legacySite.accessToken, uid: legacyUid,
+        metadata: { source: 'newapi-checkin', siteUrl: legacySite.siteUrl, userId: legacySite.userId,
+          reference: false, legacyId: legacySite.providerId, modelKey: 'sk-fixture-key' } },
+    } },
+  ];
+  for (const item of cases) {
+    const directory = await mkdtemp(join(tmpdir(), 'newapi-hub-refuse-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const paths = api.pathsOf(directory);
+    await api.writeJsonAtomic(paths.accounts, item.direct ? { accounts: [], directSites: [item.site] } : { accounts: [item.site] });
+    await api.writeJsonAtomic(paths.providers, { providers: [] });
+    await api.writeJsonAtomic(paths.auth, item.auth);
+    const beforeAccounts = await readFile(paths.accounts, 'utf8');
+    const beforeAuth = await readFile(paths.auth, 'utf8');
+    const hub = createHub({ ...api, paths });
+    await assert.rejects(() => hub.remove(item.site.providerId), /sign out/i, item.name);
+    assert.equal(await readFile(paths.accounts, 'utf8'), beforeAccounts, item.name + ' config unchanged');
+    assert.equal(await readFile(paths.auth, 'utf8'), beforeAuth, item.name + ' auth unchanged');
+  }
+});
+
+test('account site removal succeeds without creating or changing host auth', async t => {
+  const { paths, hub } = await fixture(t);
   const listed = await hub.list();
-  const removed = await hub.remove('caroline', listed.revision);
+  const removed = await hub.remove('sample', listed.revision);
   assert.deepEqual(removed.sites, []);
   assert.deepEqual(await api.readJson(paths.accounts), { accounts: [] });
-  assert.deepEqual(Object.keys(await api.readJson(paths.auth)), ['other']);
+  await assert.rejects(() => readFile(paths.auth, 'utf8'), error => error.code === 'ENOENT');
+});
+
+test('fault-injected accounts persistence failure leaves host auth untouched', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'newapi-hub-fault-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const paths = api.pathsOf(directory);
+  const site = { providerId: 'solo', name: 'Solo', siteUrl: 'https://solo.example' };
+  await api.writeJsonAtomic(paths.accounts, { accounts: [], directSites: [site] });
+  await api.writeJsonAtomic(paths.providers, { providers: [] });
+  await api.writeJsonAtomic(paths.auth, { other: { type: 'api', key: 'other' } });
+  const beforeAuth = await readFile(paths.auth, 'utf8');
+  const hub = createHub({ ...api, paths,
+    writeJsonAtomic: async (path, value) => {
+      if (path === paths.accounts) throw new Error('injected accounts persistence failure');
+      return api.writeJsonAtomic(path, value);
+    },
+  });
+  await assert.rejects(() => hub.remove('solo'), /injected accounts persistence failure/);
+  assert.equal((await api.readJson(paths.accounts)).directSites.length, 1);
+  assert.equal(await readFile(paths.auth, 'utf8'), beforeAuth);
+});
+
+test('site removal fails closed when a host sign-in saves auth during config persistence', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'newapi-hub-race-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const paths = api.pathsOf(directory);
+  const site = { providerId: 'solo', name: 'Solo', siteUrl: 'https://solo.example' };
+  await api.writeJsonAtomic(paths.accounts, { accounts: [], directSites: [site] });
+  await api.writeJsonAtomic(paths.providers, { providers: [] });
+  let injected = false;
+  const hub = createHub({ ...api, paths,
+    writeJsonAtomic: async (path, value) => {
+      if (path === paths.accounts && !injected) {
+        injected = true;
+        await api.writeJsonAtomic(paths.auth, { solo: { type: 'oauth', refresh: '', expires: 0, access: 'sk-solo', uid: 'uid-solo',
+          metadata: { source: 'newapi-checkin', providerId: 'solo', siteUrl: 'https://solo.example', kind: 'direct' } } });
+      }
+      return api.writeJsonAtomic(path, value);
+    },
+  });
+  await assert.rejects(() => hub.remove('solo'), /raced|sign out/i);
+  assert.equal((await api.readJson(paths.accounts)).directSites.length, 1);
+  assert.deepEqual(Object.keys(await api.readJson(paths.auth)), ['solo']);
 });
 
 test('effective provider IDs stay unique across accounts and direct sites', async t => {
@@ -285,6 +350,37 @@ test('provider key normalization respects the 512-character boundary', async t =
   const tooLong = await hub.plan({ ...sample, apiKey: 'k'.repeat(510) }, { accounts: [sample] });
   assert.equal(tooLong.action, 'conflict');
   assert.equal(tooLong.code, 'explicit-key-invalid');
+});
+
+test('hub plan and ensure reject prefixed management and reused sk- keys before CLI or state changes', async t => {
+  const managed = { ...sample, accessToken: 'management_fixture_token' };
+  for (const apiKey of ['sk-' + 'nap_' + 'fixture_token', 'sk-' + 'sk-' + 'fixture_token', 'sk-' + managed.accessToken]) {
+    const { paths } = await fixture(t, { accounts: [{ ...managed, apiKey }] });
+    const calls = [];
+    const writes = [];
+    const hub = createHub({ ...api, paths,
+      runMagpie: async (...args) => { calls.push(args); throw new Error('must not run CLI'); },
+      setProviderKey: async (...args) => { writes.push(args); throw new Error('must not write key'); },
+      fetchBalance: async () => ({ id: '419' }),
+      listTokens: async () => { throw new Error('must not list tokens'); },
+      revealKeys: async () => { throw new Error('must not reveal keys'); },
+    });
+    const plan = await hub.plan({ ...managed, apiKey }, { accounts: [{ ...managed, apiKey }] });
+    assert.equal(plan.action, 'conflict');
+    assert.equal(plan.code, 'explicit-key-invalid');
+    let result, failure;
+    try { result = await hub.ensure('sample', true); } catch (error) { failure = error; }
+    if (failure) assert.match(failure.message, /invalid API key|invalid inference API key/);
+    else {
+      assert.equal(result.action, 'conflict');
+      assert.equal(result.code, 'explicit-key-invalid');
+    }
+    assert.deepEqual(calls, []);
+    assert.deepEqual(writes, []);
+    assert.equal(await api.readJson(join(paths.base, 'providers-managed.json'), null), null);
+    assert.deepEqual(await api.readJson(paths.providers), { providers: [] });
+    assert.equal((await api.readJson(paths.accounts)).accounts[0].apiKey, apiKey);
+  }
 });
 
 test('provider plan never treats a management token as a model API key', async t => {
