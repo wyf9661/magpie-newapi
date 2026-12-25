@@ -21,7 +21,7 @@ const cfg = { accounts: Array.from({ length: 19 }, (_, i) => ({
   siteUrl: i === 1 ? 'https://a.example' : i === 2 ? 'https://b.example' : `https://s${i}.example`,
   name: i === 1 ? 'Caroline Site' : `Site ${i}`,
   accessToken: `fixture-${i}`, checkinEnabled: i !== 0, noticeEnabled: false,
-})), dryRun: true };
+})), schedule: { time: '00:00', timeZone: 'UTC' }, dryRun: true };
 const caroline = cfg.accounts[1];
 const carolineUid = identity(caroline).uid;
 const oldCaroline = { type: 'oauth', refresh: '', access: 'old-management-a', expires: 0,
@@ -58,6 +58,10 @@ try {
     if (u.pathname === '/api/user/self') return ok({ id: 42, quota: u.host === 'a.example' ? 500000 : 1000000 });
     if (u.pathname === '/api/token/') return ok([{ id: 5, status: 1, user_id: 42 }]);
     if (u.pathname === '/api/token/5/key') return ok({ key: 'sk-inference-' + u.host[0] });
+    if (u.pathname === '/api/user/checkin' && init.method === 'POST') {
+      if (u.host !== 'b.example') throw new Error('already checked in');
+      return ok({ quota_awarded: 50000 });
+    }
     if (u.pathname === '/api/user/checkin') return ok({ checked_in_today: u.host === 'a.example',
       active_bonus: { status: 'active', remaining_amount: 250000, expire_at: Math.floor(Date.now() / 1000) + 3600 } });
     if (u.pathname === '/v1/models' || u.pathname === '/v1/chat/completions') {
@@ -79,7 +83,7 @@ try {
     pending.delete(msg.id);
   });
   const init = await rpc('init', { directory, authPath, plugins: [{ target, spec: 'local-test' }] });
-  const ids = cfg.accounts.map(a => a === caroline ? 'newapi' : siteProviderId(a)).sort();
+  const ids = [...cfg.accounts.map(a => a === caroline ? 'newapi' : siteProviderId(a)).sort(), 'newapi-add'];
   assert.deepEqual(init.plugins[0].provides, ids);
   assert.ok(!init.plugins[0].provides.includes('newapi-checkin'));
   await io.writeJsonAtomic(paths.accounts, { ...cfg, dryRun: false });
@@ -147,7 +151,10 @@ try {
     const usage = await rpc('usage', params);
     assert.equal(usage.balance, amount);
     assert.equal(usage.windows.find(w => w.name === '临时额度').display, '$0.50');
-    assert.equal(usage.windows.find(w => w.name === '签到').display, letter === 'a' ? '已签到' : '今日未签');
+    assert.equal(usage.windows.some(w => w.name === '签到'), false);
+    const checkin = await rpc('checkin', params);
+    assert.equal(checkin.outcome, letter === 'a' ? 'done' : 'claimed');
+    if (letter === 'b') assert.equal(checkin.credit, 0.1);
     assert.ok(usage.windows.find(w => w.name === '模型').display.includes('only-' + letter));
     const options = await rpc('load', params);
     assert.equal(options.baseURL, 'https://' + letter + '.example/v1');
