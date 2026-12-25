@@ -18,6 +18,7 @@
     "core.mjs",
     "read-document.mjs",
     "flight.mjs",
+    "lifecycle.mjs",
     "lease.mjs",
     "accounts.mjs",
     "login.mjs",

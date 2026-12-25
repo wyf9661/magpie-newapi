@@ -191,6 +191,14 @@ export function createHub(io) {
       if (pluginItems(pluginDoc).some(item => pluginItemIds(item).includes(site.providerId) && !ownPluginSpec(item?.spec))) throw new Error('provider id conflicts with another plugin');
       const saved = paths.auth ? await readJson(paths.auth, {}) : {};
       if (Object.keys(saved).some(key => key === site.providerId || key.startsWith(site.providerId + '#'))) throw new Error('provider id conflicts with an existing login');
+      const reserved = 'newapi-add';
+      if (io.findProvider(existing, reserved) || groupIds.has(reserved) ||
+          cfg.accounts.some(a => a.providerId === reserved) ||
+          Object.keys(saved).some(key => key === reserved || key.startsWith(reserved + '#')) ||
+          pluginItems(pluginDoc).some(item => pluginItemIds(item).includes(reserved) && !ownPluginSpec(item?.spec))) {
+        throw new Error('reserved add-site slot is occupied');
+      }
+      if (cfg.accounts.length >= 100) throw new Error('site slots full');
       if (cfg.accounts.some(a => a.providerId === site.providerId)) throw new Error('duplicate provider id');
       if (cfg.accounts.some(a => siteBase(a) === site.siteUrl && String(a.userId) === site.userId)) throw new Error('duplicate site identity');
       cfg.accounts.push({ enabled: true, checkinEnabled: true, noticeEnabled: true, ...site, nativeProvider: true });

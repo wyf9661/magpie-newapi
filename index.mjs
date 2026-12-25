@@ -16,6 +16,7 @@ import { SOURCE, accountStore, sameAccount, manualOnly, siteProviderId, identity
 import { loginMethods, ownedEnabledTokens, syncExisting, validAT } from './login.mjs';
 import { createBindings } from './bindings.mjs';
 import { createRouting } from './routing.mjs';
+import { createHostRelistQueue } from './lifecycle.mjs';
 import { createUsage } from './usage.mjs';
 import { createQuest } from './quest.mjs';
 import { NEWAPI_ICON, accountLabel, accountText, siteLabel } from './presentation.mjs';
@@ -1177,30 +1178,68 @@ async function tick(paths) {
 let timer = null;
 const siteSlots = new Map();
 
-function scheduleHostRelist(providerId) {
-  // The host enumerates config/auth hook slots when the plugin loads. A new
-  // site added at runtime needs one off/on cycle before its provider is
-  // visible; run it in a detached child that survives this plugin restart.
-  const script = 'sleep 2; "$1" plugin off magpie-newapi; "$1" plugin on magpie-newapi; ' +
-    'i=0; while [ "$i" -lt 30 ]; do "$1" provider show "$2" >/dev/null 2>&1 && "$1" provider set "$2" billing=payg && break; i=$((i+1)); sleep 1; done';
-  spawn('/bin/sh', ['-c', script, 'magpie-newapi-relist', MAGPIE_BIN, providerId],
-    { detached: true, stdio: 'ignore' }).unref();
+async function readySites(paths, pending) {
+  const saved = await readJson(paths.auth, {});
+  const cfg = await readJson(paths.accounts, { accounts: [] });
+  validateConfig(cfg);
+  const ready = [];
+  for (const [id, uid] of pending) {
+    const matching = Object.entries(saved).filter(([key]) => key === id || key.startsWith(id + '#'));
+    const login = matching[0]?.[1];
+    const site = cfg.accounts.find(a => a.providerId === id);
+    if (matching.length !== 1 || !site?.nativeProvider || site.enabled === false || login?.type !== 'oauth' ||
+        login.uid !== uid || identity(site).uid !== uid || login.access !== site.accessToken ||
+        login.metadata?.source !== SOURCE || login.metadata?.providerId !== id ||
+        login.metadata?.reference !== false || !login.metadata?.modelKey) continue;
+    if (identity(login.metadata).uid === uid) ready.push(id);
+  }
+  return ready;
 }
 
-async function addSiteIds(paths) {
-  const used = new Set([ADD_SITE_ID]);
-  for (const id of idsIn(await readJson(paths.providers, null), 'providers')) used.add(id);
-  for (const id of idsIn(await readJson(paths.providers, null), 'groups')) used.add(id);
-  const accountCfg = await readJson(paths.accounts, { accounts: [] });
+function relistSavedSites(providerIds) {
+  // Batch sites committed during the short add window into one host reload.
+  const script = 'bin="$1"; shift; "$bin" plugin off magpie-newapi; "$bin" plugin on magpie-newapi; ' +
+    'for provider in "$@"; do i=0; while [ "$i" -lt 30 ]; do "$bin" provider show "$provider" >/dev/null 2>&1 && "$bin" provider set "$provider" billing=payg && break; i=$((i+1)); sleep 1; done; done';
+  spawn('/bin/sh', ['-c', script, 'magpie-newapi-relist', MAGPIE_BIN, ...providerIds],
+    { detached: true, stdio: 'ignore' })
+    .on('error', () => log('Site saved; plugin reload failed. Reload the plugin manually.')).unref();
+}
+
+function relistQueue(paths, pending) {
+  // Host save happens after authorize returns. A rejected or delayed save must
+  // not cycle the plugin or change billing for an unauthenticated provider.
+  return createHostRelistQueue(async (ids, batch) => {
+    try {
+      let ready;
+      for (let i = 0; i < 10; i++) {
+        ready = await readySites(paths, batch);
+        if (ready.length === ids.length) break;
+        if (i < 9) await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      for (const id of ready) pending.delete(batch.get(id));
+      if (ready.length) relistSavedSites(ready);
+      if (ready.length < ids.length) log('Site saved; login not confirmed. Check the provider before retrying.');
+    } catch { log('Cannot verify saved login. Check site settings before reloading.'); }
+  });
+}
+
+async function addSiteIds(paths, load = readJson, config) {
+  const used = new Set();
+  const providerDoc = await load(paths.providers, null);
+  for (const id of idsIn(providerDoc, 'providers')) used.add(id);
+  for (const id of idsIn(providerDoc, 'groups')) used.add(id);
+  const accountCfg = config ?? await load(paths.accounts, { accounts: [] });
   if (Array.isArray(accountCfg.accounts)) for (const a of accountCfg.accounts) if (a?.providerId) used.add(a.providerId);
-  const saved = paths.auth ? await readJson(paths.auth, {}) : {};
+  const saved = paths.auth ? await load(paths.auth, {}) : {};
   for (const key of Object.keys(saved)) {
     used.add(key);
     const base = key.split('#')[0];
     if (base) used.add(base);
   }
-  const pluginDoc = await readJson(join(dirname(paths.base), 'plugin-providers.json'), []);
+  const pluginDoc = await load(join(dirname(paths.base), 'plugin-providers.json'), []);
   for (const id of pluginItems(pluginDoc).filter(item => !ownPluginSpec(item?.spec)).flatMap(pluginItemIds)) if (id) used.add(id);
+  if (used.has(ADD_SITE_ID)) throw new LoginError('保留 ID newapi-add 已被占用。');
+  used.add(ADD_SITE_ID);
   return used;
 }
 
@@ -1216,7 +1255,7 @@ function derivedProviderId(siteUrl, userId, used) {
   throw new LoginError('无法分配站点 ID。');
 }
 
-async function addSiteConflict(paths, providerId) {
+async function resumeConflict(paths, providerId, resume) {
   const existing = await readJson(paths.providers, null);
   if (findProvider(existing, ADD_SITE_ID)) return '保留 ID newapi-add 已被现有供应商占用。';
   if (new Set(idsIn(existing, 'groups')).has(ADD_SITE_ID)) return '保留 ID newapi-add 与现有路由组冲突。';
@@ -1226,7 +1265,11 @@ async function addSiteConflict(paths, providerId) {
   if (Object.keys(saved).some(key => key === ADD_SITE_ID || key.startsWith(ADD_SITE_ID + '#'))) return '保留 ID newapi-add 已有登录记录。';
   if (findProvider(existing, providerId)) return '站点 ID 已被现有供应商占用。';
   if (new Set(idsIn(existing, 'groups')).has(providerId)) return '站点 ID 与现有路由组冲突。';
-  if (Array.isArray(accountCfg.accounts) && accountCfg.accounts.some(a => a.providerId === providerId)) return '站点 ID 已被站点占用。';
+  const existingSite = accountCfg.accounts?.find(a => a.providerId === providerId);
+  if (!existingSite?.nativeProvider || existingSite.enabled === false ||
+      ['siteUrl', 'name', 'userId', 'accessToken', 'tokenId', 'checkinSite'].some(k => existingSite[k] !== resume[k])) {
+    throw new LoginError('站点配置已变更，请从原供应商重新登录。');
+  }
   if (Object.keys(saved).some(key => key === providerId || key.startsWith(providerId + '#'))) return '站点 ID 已有登录记录。';
 
   const pluginDoc = await readJson(join(dirname(paths.base), 'plugin-providers.json'), []);
@@ -1282,6 +1325,10 @@ async function server(input, options = {}, slot = 0) {
   if (!site) return {};
   const hostManaged = input?.project?.id === "magpie";
   if (site.isAddSite) {
+    // Only this still-loaded slot can resume its own interrupted handoff.
+    // After re-enumeration the existing fixed site owns all future logins.
+    const pending = new Map();
+    const scheduleHostRelist = relistQueue(paths, pending);
     const addPrompts = [
       { type: 'text', key: 'name', message: '站点名称', validate: v => String(v ?? '').trim() ? undefined : '请输入站点名称' },
       { type: 'text', key: 'siteUrl', message: 'NewAPI 站点地址（例如 https://api.example.com）', validate: v => { try { siteBase({ siteUrl: String(v ?? '').trim() }); return undefined; } catch { return '请输入有效的 HTTPS 站点地址'; } } },
@@ -1313,22 +1360,36 @@ async function server(input, options = {}, slot = 0) {
           if (tokenId && !/^[A-Za-z0-9_-]{1,128}$/.test(tokenId)) throw new LoginError('令牌 ID 格式不正确。');
           let normalizedCheckinSite;
           if (checkinSite) { try { normalizedCheckinSite = siteBase({ siteUrl: checkinSite }); } catch { throw new LoginError('签到站点地址无效。'); } }
-          const providerId = derivedProviderId(siteUrl, userId, await addSiteIds(paths));
-          const conflict = await addSiteConflict(paths, providerId);
-          if (conflict) throw new LoginError(conflict);
           const cfg = await readJson(paths.accounts, { accounts: [] });
           validateConfig(cfg);
-          if (cfg.accounts.some(a => a.providerId === providerId)) throw new LoginError('站点 ID 已存在。');
-          if (cfg.accounts.some(a => siteBase(a) === siteUrl && String(a.userId) === userId)) throw new LoginError('同一站点和用户已经添加。');
+          const existing = cfg.accounts.find(a => siteBase(a) === siteUrl && String(a.userId) === userId);
+          const uid = identity({ siteUrl, userId }).uid;
+          if (existing && pending.get(uid) !== existing.providerId) throw new LoginError('同一站点和用户已经添加。');
+          const providerId = existing?.providerId ?? derivedProviderId(siteUrl, userId, await addSiteIds(paths, readJson, cfg));
           const account = { providerId, name, siteUrl, userId, accessToken, tokenId, enabled: true, checkinEnabled: true, noticeEnabled: true,
             ...(normalizedCheckinSite ? { checkinSite: normalizedCheckinSite } : {}) };
+          if (existing) {
+            const conflict = await resumeConflict(paths, providerId, account);
+            if (conflict) throw new LoginError(conflict);
+          }
           validateConfig({ accounts: [account] });
           signal?.throwIfAborted();
           const selected = await syncExisting({ fetchBalance, listTokens, readTokenKey }, account, { tokenId, signal });
           const record = signInRecord({ ...account, username: selected.balance?.username, email: selected.balance?.email, group: selected.balance?.group }, { ...selected, reference: false, legacyId: providerId });
-          await hubOf(paths).add(account);
+          signal?.throwIfAborted();
+          if (existing) {
+            const lease = await acquireLease(paths);
+            if (!lease) throw new LoginError('站点配置忙，请稍后重试。');
+            try {
+              const conflict = await resumeConflict(paths, providerId, account);
+              if (conflict) throw new LoginError(conflict);
+            } finally { await releaseLease(lease); }
+          } else {
+            await hubOf(paths).add(account);
+            pending.set(uid, providerId);
+          }
           siteSlots.delete(paths.base);
-          if (hostManaged) scheduleHostRelist(providerId);
+          if (hostManaged) scheduleHostRelist(providerId, uid);
           return { type: 'success', provider: providerId, accountId: record.accountId, uid: record.uid, refresh: '', expires: 0, access: record.access, metadata: record.metadata };
         } catch (e) {
           return { type: 'failed', error: e instanceof LoginError ? e.message : '站点请求或配置异常，未保存账号。' };
@@ -1398,5 +1459,8 @@ export const __test = {
   parseProviderState,
   tick,
   acquireLease,
+  addSiteIds,
+  readySites,
+  createHostRelistQueue,
   pathsOf,
 };
