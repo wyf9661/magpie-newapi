@@ -96,12 +96,22 @@ function findProvider(doc, id) {
 // ---------------------------------------------------------------------------
 // HTTP（带超时；只打管理接口，永不打模型接口）
 // ---------------------------------------------------------------------------
+// 所有出站请求共用一套超时语义：外部 signal 与固定超时合并。
+function timeoutSignal(signal, timeoutMs = HTTP_TIMEOUT_MS) {
+  return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+}
+
+// 表单体（application/x-www-form-urlencoded），与浏览器提交的编码一致。
+function formBody(params) {
+  return Object.entries(params).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+}
+
 async function httpJson(url, { method = "GET", headers = {}, body, timeoutMs = HTTP_TIMEOUT_MS, proxy, signal } = {}) {
   const res = await fetch(url, {
     method,
     headers: { "User-Agent": UA, Accept: "application/json", ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+    signal: timeoutSignal(signal, timeoutMs),
     // Management responses must not forward account headers through a redirect.
     redirect: "error",
     // 账号自有代理（Bun fetch 的 proxy 选项；magpie 插件宿主原样透传）。
@@ -393,7 +403,7 @@ async function questFetch(account, url, opts = {}) {
     method: opts.method ?? 'GET',
     headers: { ...questHeaders(account), ...(opts.headers ?? {}) },
     body: opts.body,
-    signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(HTTP_TIMEOUT_MS)]) : AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    signal: timeoutSignal(opts.signal),
     redirect: 'manual',
     ...(account.proxy ? { proxy: account.proxy } : {}),
   });
@@ -476,7 +486,7 @@ function questLoginWall(html) {
 async function questCheckinOnce(account, solver, today, opts = {}) {
   const base = checkinBase(account);
   const pageUrl = base + QUEST_PAGE;
-  const origin = new URL(base).origin;
+  const origin = questOrigin(account);
   let page;
   try { page = await questFetch(account, pageUrl, { signal: opts.signal }); }
   catch { return outcomeOf('error', 'network', '签到页请求未完成，请先检查站点记录'); }
@@ -502,8 +512,7 @@ async function questCheckinOnce(account, solver, today, opts = {}) {
   if (!solver?.enabled || !solver.baseUrl) return outcomeOf('captcha', 'verify', '站点要求 Turnstile，但未配置求解器，请到站点手动签到');
   const token = await solveTurnstile(solver, pageUrl, sitekey, opts.signal);
   if (!token) return outcomeOf('captcha', 'verify', 'Turnstile 求解失败，请到站点手动完成验证');
-  const fields = { ...form.fields, 'cf-turnstile-response': token };
-  const body = Object.entries(fields).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+  const body = formBody({ ...form.fields, 'cf-turnstile-response': token });
   const postHeaders = { 'Content-Type': 'application/x-www-form-urlencoded', Origin: origin, Referer: pageUrl };
   let res;
   try {
@@ -544,10 +553,35 @@ function questCanRelogin(account) {
     && typeof account.checkinPassword === 'string' && account.checkinPassword.trim() !== '';
 }
 
+// site-login 可能同时下发「清旧 + 设新」多条 Set-Cookie：只接受可用的 quest 值。
+// 空值、Max-Age<=0、已过期的一律丢弃；Path=/quest 的优先。
+function questCookieFrom(res) {
+  if (res.status < 200 || res.status >= 400) return null;
+  const lines = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('set-cookie') ?? ''];
+  const candidates = lines.flatMap(line => String(line).split(/,(?=[^;,=\s]+=)/))
+    .map(raw => {
+      const [pairPart, ...attrs] = String(raw).split(';');
+      const pair = pairPart.trim();
+      if (!pair.startsWith('quest=') || pair === 'quest=') return null;
+      const lower = attrs.map(a => a.trim().toLowerCase());
+      if (lower.some(a => a.startsWith('max-age=') && Number(a.slice(8)) <= 0)) return null;
+      const expires = lower.find(a => a.startsWith('expires='));
+      const at = expires ? Date.parse(expires.slice(8)) : NaN;
+      if (Number.isFinite(at) && at <= Date.now()) return null;
+      const scoped = lower.some(a => a === 'path=/quest' || a === 'path=/quest/');
+      return { pair, rank: scoped ? 0 : 1 };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.rank - b.rank);
+  if (!candidates.length) return null;
+  const cookie = `${candidates[0].pair}; new_api_has_session=1`;
+  return /^[\u0020-\u007e]{1,4096}$/.test(cookie) ? cookie : null;
+}
+
 async function questRelogin(account, solver, opts = {}) {
   if (!questCanRelogin(account)) return null;
   const base = checkinBase(account);
-  const origin = new URL(base).origin;
+  const origin = questOrigin(account);
   let sitekey = null;
   try { sitekey = await sitekeyOf(account, opts.signal); } catch { sitekey = null; }
   let token = '';
@@ -574,39 +608,21 @@ async function questRelogin(account, solver, opts = {}) {
     res = await fetch(`${base}/quest/site-login`, {
       method: 'POST',
       headers: { 'User-Agent': UA, 'Content-Type': 'application/x-www-form-urlencoded', Origin: origin, Referer: `${base}/quest/` },
-      body: `token=${encodeURIComponent(access)}`,
+      body: formBody({ token: access }),
       redirect: 'manual',
-      signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(HTTP_TIMEOUT_MS)]) : AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      signal: timeoutSignal(opts.signal),
       ...(account.proxy ? { proxy: account.proxy } : {}),
     });
   } catch { return null; }
-  if (res.status < 200 || res.status >= 400) return null;
-  const lines = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('set-cookie') ?? ''];
-  const candidates = lines.flatMap(line => String(line).split(/,(?=[^;,=\s]+=)/))
-    .map(raw => {
-      const [pairPart, ...attrs] = String(raw).split(';');
-      const pair = pairPart.trim();
-      if (!pair.startsWith('quest=') || pair === 'quest=') return null;
-      const lower = attrs.map(a => a.trim().toLowerCase());
-      if (lower.some(a => a.startsWith('max-age=') && Number(a.slice(8)) <= 0)) return null;
-      const exp = lower.find(a => a.startsWith('expires='));
-      if (exp) {
-        const t = Date.parse(exp.slice(8));
-        if (Number.isFinite(t) && t <= Date.now()) return null;
-      }
-      const prefer = lower.some(a => a === 'path=/quest' || a === 'path=/quest/') ? 0 : 1;
-      return { pair, prefer };
-    }).filter(Boolean).sort((a, b) => a.prefer - b.prefer);
-  if (!candidates.length) return null;
-  const cookie = `${candidates[0].pair}; new_api_has_session=1`;
-  return /^[\u0020-\u007e]{1,4096}$/.test(cookie) ? cookie : null;
+  return questCookieFrom(res);
 }
 
 // Callers already hold the scheduler lease (same lock as hub.mutate), so this
 // read-modify-write of accounts.json cannot race another configuration update.
 async function saveQuestCookie(paths, providerId, cookie) {
+  if (!paths?.accounts) return false;
   try {
-    const cfg = await readJson(paths?.accounts ?? '', null);
+    const cfg = await readJson(paths.accounts, null);
     const site = cfg?.accounts?.find(a => a?.providerId === providerId);
     if (!site || site.checkinFormat !== 'quest') return false;
     site.checkinCookie = cookie;
@@ -627,7 +643,6 @@ async function questCheckin(account, solver, today, opts = {}) {
     const saved = await saveQuestCookie(opts.paths, account.providerId, cookie);
     if (!saved) log(`${account.name ?? account.providerId}: 新的 quest cookie 未写回 accounts.json`);
   };
-  let current = account;
   if (!hasCookie && questCanRelogin(account)) {
     const cookie = await questRelogin(account, solver, opts);
     if (!cookie) return outcomeOf('error', 'login', '签到会话缺失，自动登录未成功，请到站点手动签到');
@@ -635,12 +650,12 @@ async function questCheckin(account, solver, today, opts = {}) {
     // A freshly issued session must not trigger a second login in the same run.
     return questCheckinOnce({ ...account, checkinCookie: cookie }, solver, today, opts);
   }
-  const outcome = await questCheckinOnce(current, solver, today, opts);
-  if (outcome.code !== 'login' || !questCanRelogin(current)) return outcome;
-  const cookie = await questRelogin(current, solver, opts);
+  const outcome = await questCheckinOnce(account, solver, today, opts);
+  if (outcome.code !== 'login' || !questCanRelogin(account)) return outcome;
+  const cookie = await questRelogin(account, solver, opts);
   if (!cookie) return outcome;
   await persist(cookie);
-  return questCheckinOnce({ ...current, checkinCookie: cookie }, solver, today, opts);
+  return questCheckinOnce({ ...account, checkinCookie: cookie }, solver, today, opts);
 }
 
 async function checkin(account, solver, today, opts = {}) {

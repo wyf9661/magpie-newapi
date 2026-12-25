@@ -41,6 +41,16 @@ export function endpointBase(value, label, allowHttpLocal = false) {
   return url.toString().replace(/\/+$/, '');
 }
 
+// 签到凭据（cookie / 账号密码）只接受可打印 ASCII，换行会污染请求头或表单。
+// 返回该字段是否已配置；配置了但非法时抛错。
+function hasCheckinText(value, label, pid) {
+  if (value === undefined || value === null || value === '') return false;
+  if (typeof value !== 'string' || !value.trim() || value.length > 4096 || !/^[\u0020-\u007e]+$/.test(value)) {
+    throw new Error(`invalid ${label} for ${pid}`);
+  }
+  return true;
+}
+
 export function validateConfig(cfg) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('invalid configuration');
   const accounts = Array.isArray(cfg.accounts) ? cfg.accounts : [];
@@ -68,27 +78,17 @@ export function validateConfig(cfg) {
     if (checkinFormat !== '' && checkinFormat !== 'standard' && checkinFormat !== 'quest') {
       throw new Error(`invalid check-in format for ${pid}`);
     }
-    const cookie = account.checkinCookie;
-    if (cookie !== undefined && cookie !== null
-      && (typeof cookie !== 'string' || !cookie.trim() || cookie.length > 4096 || !/^[\u0020-\u007e]+$/.test(cookie))) {
-      throw new Error(`invalid check-in cookie for ${pid}`);
-    }
-    for (const [label, value] of [['username', account.checkinUsername], ['password', account.checkinPassword]]) {
-      if (value !== undefined && value !== null && value !== ''
-        && (typeof value !== 'string' || !value.trim() || value.length > 4096 || !/^[\u0020-\u007e]+$/.test(value))) {
-        throw new Error(`invalid check-in login ${label} for ${pid}`);
-      }
-    }
-    const hasLoginUser = typeof account.checkinUsername === 'string' && account.checkinUsername.trim() !== '';
-    const hasLoginPassword = typeof account.checkinPassword === 'string' && account.checkinPassword.trim() !== '';
+    const hasCookie = hasCheckinText(account.checkinCookie, 'check-in cookie', pid);
+    const hasLoginUser = hasCheckinText(account.checkinUsername, 'check-in login username', pid);
+    const hasLoginPassword = hasCheckinText(account.checkinPassword, 'check-in login password', pid);
     if (hasLoginUser !== hasLoginPassword) {
       throw new Error(`check-in login username and password must be set together (${pid})`);
     }
     const hasLogin = hasLoginUser && hasLoginPassword;
-    if (checkinFormat === 'quest' && !(typeof cookie === 'string' && cookie.trim()) && !hasLogin) {
+    if (checkinFormat === 'quest' && !hasCookie && !hasLogin) {
       throw new Error(`check-in cookie is required for the quest check-in format (${pid})`);
     }
-    if (checkinFormat !== 'quest' && (hasLogin || (cookie !== undefined && cookie !== null && cookie !== ''))) {
+    if (checkinFormat !== 'quest' && (hasLogin || hasCookie)) {
       throw new Error(hasLogin
         ? `check-in login credentials require the quest check-in format (${pid})`
         : `check-in cookie requires the quest check-in format (${pid})`);

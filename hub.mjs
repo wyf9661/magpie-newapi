@@ -50,23 +50,17 @@ function normalizeCheckinFormat(value) {
   throw new Error('invalid check-in format');
 }
 
-function normalizeCheckinCookie(value) {
+// 可选字符串字段：空值统一归一成 ''（调用方据此删除该字段）。
+function normalizeOptionalText(value, label, { trim = true } = {}) {
   if (value === undefined || value === null || value === '') return '';
-  if (typeof value !== 'string') throw new Error('invalid check-in cookie');
-  return value.trim();
+  if (typeof value !== 'string') throw new Error(`invalid ${label}`);
+  return trim ? value.trim() : value;
 }
 
-function normalizeCheckinUsername(value) {
-  if (value === undefined || value === null || value === '') return '';
-  if (typeof value !== 'string') throw new Error('invalid check-in username');
-  return value.trim();
-}
-
-function normalizeCheckinPassword(value) {
-  if (value === undefined || value === null || value === '') return '';
-  if (typeof value !== 'string') throw new Error('invalid check-in password');
-  return value;
-}
+const normalizeCheckinCookie = value => normalizeOptionalText(value, 'check-in cookie');
+const normalizeCheckinUsername = value => normalizeOptionalText(value, 'check-in username');
+// 密码不 trim：前后空格可能是密码的一部分。
+const normalizeCheckinPassword = value => normalizeOptionalText(value, 'check-in password', { trim: false });
 
 function validateAddInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => !SITE_FIELDS.has(k))) throw new Error('unsupported site fields');
