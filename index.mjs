@@ -380,9 +380,7 @@ function statusResult(statusData, today) {
 const QUEST_PAGE = '/quest/';
 
 function questHeaders(account) {
-  const headers = { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' };
-  headers['Cookie'] = account.checkinCookie;
-  return headers;
+  return { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml', Cookie: account.checkinCookie };
 }
 
 function questOrigin(account) {
@@ -638,6 +636,7 @@ async function questCheckin(account, solver, today, opts = {}) {
     if (!hasCookie) return outcomeOf('error', 'login', '签到会话缺失，需要更新 check-in cookie');
     return questCheckinOnce(account, solver, today, opts);
   }
+  const attempt = (cookie) => questCheckinOnce(cookie ? { ...account, checkinCookie: cookie } : account, solver, today, opts);
   const persist = async (cookie) => {
     if (!opts.paths) return;
     const saved = await saveQuestCookie(opts.paths, account.providerId, cookie);
@@ -648,14 +647,14 @@ async function questCheckin(account, solver, today, opts = {}) {
     if (!cookie) return outcomeOf('error', 'login', '签到会话缺失，自动登录未成功，请到站点手动签到');
     await persist(cookie);
     // A freshly issued session must not trigger a second login in the same run.
-    return questCheckinOnce({ ...account, checkinCookie: cookie }, solver, today, opts);
+    return attempt(cookie);
   }
-  const outcome = await questCheckinOnce(account, solver, today, opts);
+  const outcome = await attempt();
   if (outcome.code !== 'login' || !questCanRelogin(account)) return outcome;
   const cookie = await questRelogin(account, solver, opts);
   if (!cookie) return outcome;
   await persist(cookie);
-  return questCheckinOnce({ ...account, checkinCookie: cookie }, solver, today, opts);
+  return attempt(cookie);
 }
 
 async function checkin(account, solver, today, opts = {}) {
