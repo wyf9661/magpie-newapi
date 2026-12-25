@@ -27,7 +27,10 @@ export function modelKey(value, management) {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{8,512}$/.test(value)) return null;
   const raw = value.replace(/^sk-/, '');
   if (!raw || /^(?:sk-|nap_)/i.test(raw) || raw === management?.replace(/^sk-/, '')) return null;
-  return `sk-${raw}`;
+  const key = `sk-${raw}`;
+  // Normalization must be idempotent: the stored key is parsed again on
+  // every resolve, so the prefixed form has to stay inside the same bound.
+  return /^[a-zA-Z0-9_-]{8,512}$/.test(key) ? key : null;
 }
 
 export function sameAccount(a, b) {
@@ -44,12 +47,15 @@ export function sameAccount(a, b) {
   return true;
 }
 
-// Extra users share the site and transport policy, not credentials, token
-// choices, cookies, check-in overrides, or the configured user's identity.
+// Extra users share the site transport, quota and check-in policy, but never
+// credentials (management token, model key, cookies or check-in login).
+export const SITE_POLICY_FIELDS = ['checkinSite', 'checkinFormat', 'checkinTime', 'checkinTimeZone'];
 export function panelSite(site, userId) {
   if (site.userId != null && String(site.userId) === String(userId)) return { ...site };
   const { providerId, nativeProviderId, name, siteUrl, enabled, checkinEnabled, routeEnabled, proxy, quotaPerUsd, tempQuota, tempQuotaMinUsd } = site;
-  return { providerId, nativeProviderId, name, siteUrl, enabled, checkinEnabled, routeEnabled, proxy, quotaPerUsd, tempQuota, tempQuotaMinUsd, userId };
+  const policy = { providerId, nativeProviderId, name, siteUrl, enabled, checkinEnabled, routeEnabled, proxy, quotaPerUsd, tempQuota, tempQuotaMinUsd, userId };
+  for (const key of SITE_POLICY_FIELDS) if (site[key] !== undefined) policy[key] = site[key];
+  return policy;
 }
 
 export function manualOnly(site) {
@@ -114,6 +120,19 @@ export function siteAssignments(sites, saved = {}) {
   return assigned;
 }
 
+// Configured panel accounts (with the legacy alias resolved) and config-only
+// direct sites share one provider namespace, so effective IDs must be unique.
+export function configuredSites(cfg, saved = {}) {
+  const sites = [...siteAssignments(cfg.accounts, saved), ...(cfg.directSites ?? [])];
+  const ids = new Set();
+  for (const site of sites) {
+    const id = siteProviderId(site);
+    if (ids.has(id)) throw new Error('site provider ID conflict');
+    ids.add(id);
+  }
+  return sites;
+}
+
 export function signInRecord(site, { key, tokenId, legacyId, reference = false, managed = false } = {}) {
   const { uid } = identity(site);
   const accountId = accountLabel(site);
@@ -151,7 +170,7 @@ export function accountStore(paths, readJson, expectedProviderId, requireSaved =
     cfg ??= await config();
     saved ??= paths.auth ? await readJson(paths.auth, {}) : {};
     const providerId = expectedProviderId ?? siteProviderId(fixed);
-    const latest = [...siteAssignments(cfg.accounts, saved), ...(cfg.directSites ?? [])].find(a => siteProviderId(a) === providerId);
+    const latest = configuredSites(cfg, saved).find(a => siteProviderId(a) === providerId);
     if (!latest || siteBase(latest) !== siteBase(fixed) || (!allowDisabled && (cfg.enabled === false || cfg.dryRun || latest.enabled === false))) {
       throw new Error('site binding changed');
     }
@@ -202,7 +221,10 @@ export function accountStore(paths, readJson, expectedProviderId, requireSaved =
       email: accountText(m.email || policy.email),
       group: accountText(m.plan || policy.group),
       accessToken: m.reference ? legacy.accessToken : auth.access };
-    validateConfig({ accounts: [site] });
+    // A secondary panel identity inherits the site check-in policy but not the
+    // primary account's cookie/login credentials, so quest policy may resolve
+    // without credentials and fail closed at check-in time instead.
+    validateConfig({ accounts: [site] }, { allowMissingCheckinCredentials: managed });
     const key = m.reference ? null : modelKey(m.modelKey, site.accessToken);
     const enabled = cfg.enabled !== false && !cfg.dryRun && site.enabled !== false;
     return { cfg, site, uid: auth.uid, tokenId: m.tokenId, reference: m.reference, enabled, key, routable: !!key && enabled && site.routeEnabled !== false,

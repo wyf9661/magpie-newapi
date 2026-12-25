@@ -46,6 +46,13 @@ export const loginConfigured = account =>
   typeof account?.checkinUsername === 'string' && account.checkinUsername.trim() !== ''
   && typeof account?.checkinPassword === 'string' && account.checkinPassword.trim() !== '';
 
+function assertProxy(proxy, pid) {
+  if (proxy === undefined || proxy === null || proxy === '') return;
+  let url;
+  try { url = new URL(String(proxy)); } catch { throw new Error(`invalid proxy URL for ${pid}`); }
+  if (!/^https?:$/.test(url.protocol) || !url.hostname) throw new Error(`invalid proxy URL for ${pid}`);
+}
+
 // 签到凭据（cookie / 账号密码）只接受可打印 ASCII，换行会污染请求头或表单。
 // 返回该字段是否已配置；配置了但非法时抛错。
 function hasCheckinText(value, label, pid) {
@@ -56,7 +63,7 @@ function hasCheckinText(value, label, pid) {
   return true;
 }
 
-export function validateConfig(cfg) {
+export function validateConfig(cfg, { allowMissingCheckinCredentials = false } = {}) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('invalid configuration');
   const accounts = Array.isArray(cfg.accounts) ? cfg.accounts : [];
   if (!Array.isArray(cfg.accounts)) throw new Error('accounts must be an array');
@@ -64,11 +71,18 @@ export function validateConfig(cfg) {
   const directIds = new Set();
   const directUrls = new Set();
   for (const site of cfg.directSites ?? []) {
-    if (!site || typeof site !== 'object' || Object.keys(site).some(k => !['providerId', 'name', 'siteUrl'].includes(k)) ||
-        !/^[a-z0-9][a-z0-9-]{0,127}$/.test(assertProviderId(site.providerId)) || site.providerId === 'newapi-add' ||
+    if (!site || typeof site !== 'object' || Object.keys(site).some(k => !['providerId', 'name', 'siteUrl', 'enabled', 'routeEnabled', 'proxy'].includes(k)) ||
+        // `newapi` is the legacy alias for a configured account; `newapi-add`
+        // is the login sentinel. Neither may be claimed by a config-only site.
+        !/^[a-z0-9][a-z0-9-]{0,127}$/.test(assertProviderId(site.providerId)) ||
+        site.providerId === 'newapi-add' || site.providerId === 'newapi' ||
         typeof site.siteUrl !== 'string' || siteBase(site) !== site.siteUrl ||
         typeof site.name !== 'string' || !site.name.trim() || site.name.length > 120 || /[\p{Cc}\p{Cf}]/u.test(site.name) ||
         directIds.has(site.providerId) || directUrls.has(site.siteUrl)) throw new Error('invalid direct site');
+    for (const key of ['enabled', 'routeEnabled']) {
+      if (site[key] !== undefined && typeof site[key] !== 'boolean') throw new Error(`invalid ${key} for ${site.providerId}`);
+    }
+    assertProxy(site.proxy, site.providerId);
     directIds.add(site.providerId);
     directUrls.add(site.siteUrl);
   }
@@ -80,12 +94,16 @@ export function validateConfig(cfg) {
   if (cfg.solver?.baseUrl) endpointBase(cfg.solver.baseUrl, 'solver URL', true);
   if (cfg.solver?.apiKey !== undefined && cfg.solver.apiKey !== null && cfg.solver.apiKey !== ''
     && (typeof cfg.solver.apiKey !== 'string' || !TOKEN_RE.test(cfg.solver.apiKey))) throw new Error('invalid solver key');
-  const seen = new Set();
+  const seen = new Set(directIds);
   for (const account of accounts) {
     if (!account || typeof account !== 'object' || Array.isArray(account)) throw new Error('invalid account');
     const pid = assertProviderId(account.providerId);
-    if (seen.has(pid) || directIds.has(pid) || directUrls.has(siteBase(account))) throw new Error(`duplicate provider id: ${pid}`);
+    const effectiveId = account.nativeProviderId == null ? pid : assertProviderId(account.nativeProviderId);
+    if (seen.has(pid) || seen.has(effectiveId) || directIds.has(pid) || directIds.has(effectiveId) || directUrls.has(siteBase(account))) {
+      throw new Error(`duplicate provider id: ${pid}`);
+    }
     seen.add(pid);
+    seen.add(effectiveId);
     siteBase(account);
     if (account.checkinSite !== undefined && account.checkinSite !== null && account.checkinSite !== '') {
       if (typeof account.checkinSite !== 'string') throw new Error(`invalid check-in site URL for ${pid}`);
@@ -102,7 +120,7 @@ export function validateConfig(cfg) {
       throw new Error(`check-in login username and password must be set together (${pid})`);
     }
     const hasLogin = loginConfigured(account);
-    if (checkinFormat === 'quest' && !hasCookie && !hasLogin) {
+    if (checkinFormat === 'quest' && !hasCookie && !hasLogin && !allowMissingCheckinCredentials) {
       throw new Error(`check-in cookie is required for the quest check-in format (${pid})`);
     }
     if (checkinFormat !== 'quest' && (hasLogin || hasCookie)) {
@@ -119,11 +137,7 @@ export function validateConfig(cfg) {
     for (const key of ['enabled', 'checkinEnabled', 'routeEnabled', 'tempQuota', 'noticeEnabled']) {
       if (account[key] !== undefined && typeof account[key] !== 'boolean') throw new Error(`invalid ${key} for ${pid}`);
     }
-    if (account.proxy !== undefined && account.proxy !== null && account.proxy !== '') {
-      let proxy;
-      try { proxy = new URL(String(account.proxy)); } catch { throw new Error(`invalid proxy URL for ${pid}`); }
-      if (!/^https?:$/.test(proxy.protocol) || !proxy.hostname) throw new Error(`invalid proxy URL for ${pid}`);
-    }
+    assertProxy(account.proxy, pid);
     if (account.checkinTime !== undefined && account.checkinTime !== null && !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(account.checkinTime))) throw new Error(`invalid checkin time for ${pid}`);
     if (account.checkinTimeZone !== undefined) validTimeZone(account.checkinTimeZone, `check-in time zone for ${pid}`);
     for (const key of ['tempQuotaMinUsd', 'quotaPerUsd']) {

@@ -1,14 +1,20 @@
 import { pollNotices as runNotices } from './notices.mjs';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { dirname, join } from 'node:path';
 import { accountDay, assertProviderId, checkinBase, noticeKey, siteBase, validateConfig } from './core.mjs';
-import { manualOnly } from './accounts.mjs';
+import { manualOnly, siteAssignments, siteProviderId, SOURCE } from './accounts.mjs';
 import { ownedEnabledTokens, validAT } from './login.mjs';
 
 const EDITABLE = new Set(['name', 'accessToken', 'apiKey', 'enabled', 'checkinEnabled', 'checkinSite', 'checkinFormat', 'checkinCookie', 'checkinUsername', 'checkinPassword', 'routeEnabled', 'noticeEnabled', 'checkinTime', 'checkinTimeZone', 'tempQuota', 'tempQuotaMinUsd', 'quotaPerUsd', 'proxy', 'tokenId']);
 const SITE_FIELDS = new Set(['providerId', 'siteUrl', 'userId', ...EDITABLE]);
 const has = (o, key) => Object.hasOwn(o ?? {}, key);
-const cleanKey = key => typeof key === 'string' && /^[A-Za-z0-9_-]{8,512}$/.test(key) && !/^nap_/i.test(key) && !key.includes('*') ? (key.startsWith('sk-') ? key : `sk-${key}`) : null;
+const cleanKey = key => {
+  if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{8,512}$/.test(key) || /^nap_/i.test(key) || key.includes('*')) return null;
+  const normalized = key.startsWith('sk-') ? key : `sk-${key}`;
+  return /^[A-Za-z0-9_-]{8,512}$/.test(normalized) ? normalized : null;
+};
+const DIRECT_EDITABLE = new Set(['name', 'enabled', 'routeEnabled', 'proxy']);
 const normalizedSiteKey = value => cleanKey(value) || (typeof value === 'string' && /^nap_[^\s]{1,4096}$/i.test(value) ? value : null);
 const magpieId = value => /^[a-z0-9][a-z0-9-]{0,127}$/.test(String(value ?? ''));
 const OWN_PLUGIN_SPEC = /^github:wyf9661\/magpie-newapi(?:-checkin)?(?:#[A-Za-z0-9._/-]+)?$/i;
@@ -110,6 +116,61 @@ export function assertBinding(provider, account) {
   if (user !== undefined && String(user) !== String(account.userId)) throw new Error('provider identity conflict');
 }
 
+async function lockAuthStore(path) {
+  const lock = path + '.lock';
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const started = Date.now();
+  for (;;) {
+    try {
+      const handle = await open(lock, 'wx', 0o600);
+      await handle.close();
+      return async () => { await unlink(lock).catch(() => {}); };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    try {
+      const info = await stat(lock);
+      if (Date.now() - info.mtimeMs > 10000) await unlink(lock).catch(() => {});
+    } catch { /* lock went away */ }
+    if (Date.now() - started > 20000) throw new Error('auth store busy');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+// Removing a site target also clears the host sign-ins bound to that site;
+// otherwise plugin-auth.json keeps orphaned accounts with no site config.
+async function removeSiteAuth(paths, site) {
+  if (!paths.auth) return [];
+  const unlock = await lockAuthStore(paths.auth);
+  try {
+    let raw;
+    try { raw = await readFile(paths.auth, 'utf8'); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    let all;
+    try { all = JSON.parse(raw); } catch { throw new Error('plugin auth store unreadable'); }
+    if (!all || typeof all !== 'object' || Array.isArray(all)) throw new Error('plugin auth store unreadable');
+    const url = siteBase(site);
+    const ids = new Set([site.providerId, siteProviderId(site)].filter(Boolean));
+    const keys = Object.keys(all).filter(key => {
+      const m = all[key]?.metadata;
+      if (m?.source !== SOURCE) return false;
+      if (m.siteUrl) {
+        try { if (siteBase({ siteUrl: m.siteUrl }) === url) return true; } catch { /* invalid binding */ }
+      }
+      return [...ids].some(id => key === id || key.startsWith(id + '#'));
+    });
+    if (!keys.length) return [];
+    for (const key of keys) delete all[key];
+    const tmp = `${paths.auth}.${randomUUID()}.tmp`;
+    const handle = await open(tmp, 'w', 0o600);
+    try { await handle.writeFile(JSON.stringify(all, null, 2) + '\n'); await handle.sync(); }
+    finally { await handle.close(); }
+    try { await rename(tmp, paths.auth); }
+    catch (error) { await unlink(tmp).catch(() => {}); throw error; }
+    return keys;
+  } finally { await unlock(); }
+}
+
 export function createHub(io) {
   const { paths, readJson, writeJsonAtomic, acquireLease, releaseLease, runMagpie, siteJson, fetchBalance, listTokens, revealKeys } = io;
   const registry = join(paths.base, 'providers-managed.json');
@@ -125,9 +186,7 @@ export function createHub(io) {
     const state = await readJson(paths.state, { accounts: {} });
     const providers = await readJson(paths.providers, { providers: [] });
     const managed = await managedDoc();
-    return {
-      revision: await revision(), enabled: cfg.enabled !== false, dryRun: cfg.dryRun === true,
-      sites: cfg.accounts.map(a => {
+    const sites = cfg.accounts.map(a => {
         const e = state.accounts?.[a.providerId] ?? {};
         const provider = io.findProvider(providers, a.providerId);
         return {
@@ -159,8 +218,16 @@ export function createHub(io) {
             } : {}),
           },
         };
-      }),
-    };
+      });
+    for (const a of cfg.directSites ?? []) {
+      sites.push({
+        providerId: a.providerId, name: a.name || a.providerId, siteUrl: siteBase(a),
+        direct: true, enabled: a.enabled !== false, checkinEnabled: false,
+        routeEnabled: a.routeEnabled ?? null, proxyConfigured: Boolean(a.proxy),
+        hasProvider: Boolean(io.findProvider(providers, a.providerId)),
+      });
+    }
+    return { revision: await revision(), enabled: cfg.enabled !== false, dryRun: cfg.dryRun === true, sites };
   }
   async function locked(operation) {
     const lease = await acquireLease(paths);
@@ -202,7 +269,8 @@ export function createHub(io) {
         throw new Error('reserved add-site slot is occupied');
       }
       if (cfg.accounts.length + (cfg.directSites?.length ?? 0) >= 100) throw new Error('site slots full');
-      if ([...cfg.accounts, ...(cfg.directSites ?? [])].some(a => a.providerId === site.providerId)) throw new Error('duplicate provider id');
+      const effectiveIds = [...siteAssignments(cfg.accounts, saved), ...(cfg.directSites ?? [])].map(siteProviderId);
+      if (effectiveIds.includes(site.providerId)) throw new Error('duplicate provider id');
       if ((cfg.directSites ?? []).some(a => a.siteUrl === site.siteUrl) || cfg.accounts.some(a => siteBase(a) === site.siteUrl)) throw new Error('duplicate site identity');
       signal?.throwIfAborted();
       if (direct) (cfg.directSites ??= []).push(site);
@@ -228,7 +296,13 @@ export function createHub(io) {
     const checkinPassword = hasCheckinPassword ? normalizeCheckinPassword(rawCheckinPassword) : undefined;
     return mutate(async cfg => {
       const site = cfg.accounts.find(a => a.providerId === id);
-      if (!site) throw new Error('unknown site');
+      if (!site) {
+        const direct = (cfg.directSites ?? []).find(a => a.providerId === id);
+        if (!direct) throw new Error('unknown site');
+        if (Object.keys(patch).some(k => !DIRECT_EDITABLE.has(k))) throw new Error('unsupported site fields for direct site');
+        Object.assign(direct, rest);
+        return;
+      }
       Object.assign(site, rest);
       if (hasCheckinSite) {
         if ((checkinSite || '') !== (site.checkinSite ?? '')) {
@@ -264,10 +338,22 @@ export function createHub(io) {
   async function remove(id, expectedRevision) {
     assertProviderId(id);
     return mutate(async cfg => {
-      if (!cfg.accounts.some(a => a.providerId === id)) throw new Error('unknown site');
-      cfg.accounts = cfg.accounts.filter(a => a.providerId !== id);
-      // This unregisters the management account only. A native provider, its
-      // keys, routing groups, claims and history are deliberately not deleted.
+      const account = cfg.accounts.find(a => a.providerId === id);
+      const direct = (cfg.directSites ?? []).find(a => a.providerId === id);
+      if (!account && !direct) throw new Error('unknown site');
+      const target = account ?? direct;
+      if (account) {
+        cfg.accounts = cfg.accounts.filter(a => a.providerId !== id);
+        // This unregisters the management account only. A native provider, its
+        // keys, routing groups, claims and history are deliberately not deleted.
+      } else {
+        cfg.directSites = cfg.directSites.filter(a => a.providerId !== id);
+        if (!cfg.directSites.length) delete cfg.directSites;
+      }
+      // Remove the host sign-ins bound to the deleted site target; otherwise
+      // plugin-auth.json keeps orphaned accounts with no configuration entry.
+      validateConfig(cfg);
+      await removeSiteAuth(paths, target);
     }, expectedRevision);
   }
   async function managedDoc() { return (await readJson(registry, { sites: {} })) ?? { sites: {} }; }
@@ -359,7 +445,10 @@ export function createHub(io) {
     assertProviderId(id);
     const cfg = await config(); validateConfig(cfg);
     const account = cfg.accounts.find(a => a.providerId === id);
-    if (!account) throw new Error('unknown site');
+    if (!account) {
+      if ((cfg.directSites ?? []).some(a => a.providerId === id)) return { providerId: id, action: 'native-provider' };
+      throw new Error('unknown site');
+    }
     const managed = await managedDoc(); managed.sites ??= {};
     if (managed.sites[id]?.pending) return { providerId: id, action: 'pending', code: 'inspect-native-provider-before-reconcile' };
     const result = await plan(account, cfg);
@@ -430,7 +519,10 @@ export function createHub(io) {
       assertProviderId(id);
       const cfg = await config(); validateConfig(cfg);
       const account = cfg.accounts.find(a => a.providerId === id);
-      if (!account) throw new Error('unknown site');
+      if (!account) {
+        if ((cfg.directSites ?? []).some(a => a.providerId === id)) return { providerId: id, action: 'native-provider' };
+        throw new Error('unknown site');
+      }
       if (account.nativeProvider === true) return { providerId: id, action: 'native-provider' };
       const providers = await providerDoc();
       const managed = await managedDoc(); managed.sites ??= {};
@@ -489,7 +581,9 @@ export function createHub(io) {
     assertProviderId(id);
     const cfg = await config(); validateConfig(cfg);
     const account = cfg.accounts.find(a => a.providerId === id);
-    return account ? { account, cfg } : null;
+    if (account) return { account, cfg };
+    const direct = (cfg.directSites ?? []).find(a => a.providerId === id);
+    return direct ? { direct, cfg } : null;
   }
   return { list, add, addDirect, update, remove, ensure, ensureLocked, reconcile, plan, pollProvidersLocked, notices, pollNotices, markNoticesRead, site };
 }

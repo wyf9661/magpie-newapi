@@ -89,7 +89,7 @@ export function loginMethods(store, io, fixedSite, providerId = siteProviderId(f
       if (retry && retry.uid !== uid) fail('账号与所选行不一致，请添加新账号。');
       const primary = String(fixed.userId) === String(login.userId);
       const site = { ...panelSite(fixed, login.userId), ...login };
-      validateConfig({ accounts: [site] });
+      validateConfig({ accounts: [site] }, { allowMissingCheckinCredentials: !primary });
       const previous = await store.previous(uid, providerId, fixed);
       const tokenId = suppliedToken || site.tokenId || previous.tokenId;
       const selected = await syncExisting(io, site, { tokenId, signal });

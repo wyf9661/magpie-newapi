@@ -103,9 +103,73 @@ test('a direct account resolves without panel credentials and never becomes chec
   assert.equal((await method.authorize({ apiKey: 'sk-direct_key_bytes_1', accountName: 'Renamed' })).uid, record.uid);
 });
 
+test('key normalization is idempotent at the 512-character contract boundary', async () => {
+  const { modelKey } = await import('../accounts.mjs');
+  const { directKey } = await import('../direct.mjs');
+  const raw = 'a'.repeat(509);
+  const max = 'sk-' + raw;
+  assert.equal(max.length, 512);
+  assert.equal(modelKey(raw), max);
+  assert.equal(modelKey(max), max);
+  assert.equal(modelKey(modelKey(raw)), max);
+  assert.equal(directKey(raw), max);
+  assert.equal(directKey(max), max);
+  assert.equal(directKey(directKey(raw)), max);
+  // Bare keys above 509 characters would grow past the 512-character bound
+  // after prefixing and could not be parsed again.
+  assert.equal(modelKey('a'.repeat(510)), null);
+  assert.equal(modelKey('a'.repeat(512)), null);
+  assert.equal(directKey('a'.repeat(510)), null);
+  assert.equal(directKey('a'.repeat(512)), null);
+  assert.equal(directKey('sk-' + raw + 'a'), null);
+  // Minimum boundaries stay unchanged.
+  assert.equal(directKey('abcdefgh'), 'sk-abcdefgh');
+  assert.equal(directKey('abcdefg'), null);
+  assert.equal(directKey('sk-abcde'), 'sk-abcde');
+  assert.equal(directKey('sk-abcd'), null);
+});
+
+test('a maximum-length direct key stays usable after sign-in', async t => {
+  const { paths } = await fixture(t);
+  const calls = offline(t);
+  const raw = 'b'.repeat(509);
+  const method = directMethod({ prepare: async () => site, commit: async () => {} });
+  const oversized = await method.authorize({ apiKey: 'c'.repeat(510), accountName: 'Too long' });
+  assert.equal(oversized.type, 'failed');
+  assert.equal(calls.length, 0, 'an over-bound key is refused before any site call');
+  const result = await method.authorize({ apiKey: raw, accountName: 'Max key' });
+  assert.equal(result.type, 'success', result.error);
+  assert.equal(result.access, 'sk-' + raw);
+  assert.equal(result.access.length, 512);
+  assert.equal(directBinding(result, site), 'sk-' + raw);
+  const store = accountStore(paths, io.readJson, 'mazol');
+  const context = await store.resolve(result);
+  assert.equal(context.key, 'sk-' + raw);
+  assert.equal(context.routable, true);
+  assert.equal(calls.length, 1);
+});
+
+test('a config-only direct site carries its own site proxy without panel placeholders', async t => {
+  const { paths } = await fixture(t);
+  const proxied = { ...site, proxy: 'http://127.0.0.1:8080', routeEnabled: true, enabled: true };
+  await io.writeJsonAtomic(paths.accounts, { accounts: [], directSites: [proxied] });
+  const calls = offline(t);
+  const method = directMethod({ prepare: async () => proxied, commit: async () => {} });
+  const result = await method.authorize({ apiKey: 'proxy_site_key_123', accountName: 'Proxy key' });
+  assert.equal(result.type, 'success', result.error);
+  assert.equal(calls[0].init.proxy, proxied.proxy);
+  const context = await accountStore(paths, io.readJson, 'mazol').resolve(result);
+  assert.equal(context.site.proxy, proxied.proxy);
+  assert.equal(context.site.routeEnabled, true);
+  assert.equal(context.site.accessToken, undefined);
+});
+
 test('direct site registration rejects duplicates, reserved ids, unknown fields and managed collisions', () => {
   assert.doesNotThrow(() => io.validateConfig({ accounts: [], directSites: [site] }));
+  assert.doesNotThrow(() => io.validateConfig({ accounts: [], directSites: [{ ...site, enabled: false, routeEnabled: true, proxy: 'http://127.0.0.1:8080' }] }));
   assert.throws(() => io.validateConfig({ accounts: [], directSites: [{ ...site, extra: true }] }));
+  assert.throws(() => io.validateConfig({ accounts: [], directSites: [{ ...site, enabled: 'no' }] }));
+  assert.throws(() => io.validateConfig({ accounts: [], directSites: [{ ...site, proxy: 'ftp://127.0.0.1' }] }));
   assert.throws(() => io.validateConfig({ accounts: [], directSites: [{ ...site, providerId: 'newapi-add' }] }));
   assert.throws(() => io.validateConfig({ accounts: [], directSites: [site, { ...site, providerId: 'other' }] }));
   assert.throws(() => io.validateConfig({ accounts: [], directSites: [site, { ...site, siteUrl: 'https://b.example', name: 'B' }] }));

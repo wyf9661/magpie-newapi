@@ -49,6 +49,28 @@ async function status() {
       balanceError: e.balance?.error ?? null,
     };
   });
+  for (const a of cfg.directSites ?? []) {
+    const siteToday = __test.accountDay(a, cfg);
+    sites.push({
+      providerId: a.providerId,
+      name: a.name,
+      enabled: a.enabled !== false,
+      direct: true,
+      checkinEnabled: false,
+      checkinTime: null,
+      tempQuota: false,
+      date: siteToday,
+      today: "inactive",
+      code: "direct",
+      message: "API Key 直连不参与签到",
+      reward: null,
+      checkedAt: null,
+      attempts: 0,
+      manualAttempts: 0,
+      balance: null,
+      balanceError: null,
+    });
+  }
   return {
     now: new Date().toISOString(),
     today,
@@ -78,7 +100,9 @@ async function status() {
 // 显式目标：要么给一个站，要么 --all；裸跑不能悄悄对全部站动手。
 async function targets(arg, cmd) {
   const cfg = await read(paths.accounts, { accounts: [] });
-  const ids = (cfg.accounts ?? []).map((a) => a.providerId);
+  const accounts = cfg.accounts ?? [];
+  const directSites = cfg.directSites ?? [];
+  const ids = [...accounts.map((a) => a.providerId), ...directSites.map((a) => a.providerId)];
   if (!arg) {
     console.error(`usage: manager.mjs ${cmd} <providerId|--all>`);
     process.exit(2);
@@ -90,7 +114,7 @@ async function targets(arg, cmd) {
     }
     return [arg];
   }
-  return (cfg.accounts ?? []).filter((a) => a.enabled !== false).map((a) => a.providerId);
+  return [...accounts, ...directSites].filter((a) => a.enabled !== false).map((a) => a.providerId);
 }
 
 const [cmd = "status", arg] = process.argv.slice(2);

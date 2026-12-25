@@ -12,7 +12,7 @@ import { execFile, spawn } from "node:child_process";
 import { HTTP_TIMEOUT_MS, accountDay, assertProviderId, checkinBase, endpointBase, siteBase, solveWafChallenge, summarizeBonus, summarizeGrants, timeoutSignal, validateConfig } from "./core.mjs";
 import { assertBinding, createHub, idsIn, ownPluginSpec, pluginItems, pluginItemIds } from "./hub.mjs";
 
-import { SOURCE, accountStore, sameAccount, manualOnly, siteProviderId, identity, siteAssignments, signInRecord } from "./accounts.mjs";
+import { SOURCE, accountStore, sameAccount, manualOnly, modelKey, siteProviderId, identity, siteAssignments, signInRecord, configuredSites } from "./accounts.mjs";
 import { directMethod, directBinding } from './direct.mjs';
 import { loginMethods, ownedEnabledTokens, syncExisting, validAT } from './login.mjs';
 import { createBindings } from './bindings.mjs';
@@ -513,7 +513,7 @@ async function revealKeys(account, ids) {
   return out;
 }
 
-const normalizeKey = (k) => (typeof k === "string" && /^[A-Za-z0-9_-]{8,512}$/.test(k) && !/^nap_/i.test(k) ? (k.startsWith("sk-") ? k : `sk-${k}`) : null);
+const normalizeKey = (k) => typeof k === "string" ? modelKey(k) : null;
 
 async function setProviderKey(providerId, key) {
   providerId = assertProviderId(providerId);
@@ -874,7 +874,16 @@ async function manualCheckin(paths, providerId, native, scheduled) {
     const cfg = current?.cfg ?? await readJson(paths.accounts, null);
     validateConfig(cfg);
     const account = current?.site ?? cfg.accounts.find(a => a.providerId === providerId);
-    if (account?.providerId !== providerId) return outcomeOf('error', 'unknown-site', '账号不存在或已变更');
+    if (account?.providerId !== providerId) {
+      const direct = (cfg.directSites ?? []).find(a => a.providerId === providerId);
+      if (direct) {
+        if (cfg.enabled === false || cfg.dryRun || direct.enabled === false) {
+          return { ...outcomeOf('error', cfg.dryRun ? 'dry-run' : 'disabled', '签到已关闭'), providerId, name: direct.name };
+        }
+        return { ...outcomeOf('inactive', 'direct', 'API Key 直连不参与签到'), providerId, name: direct.name };
+      }
+      return outcomeOf('error', 'unknown-site', '账号不存在或已变更');
+    }
     if (cfg.enabled === false || cfg.dryRun || account.enabled === false || manualOnly(account)) {
       return { ...outcomeOf('error', cfg.dryRun ? 'dry-run' : 'disabled', '签到已关闭'), providerId, name: account.name };
     }
@@ -972,12 +981,19 @@ async function refreshOne(paths, providerId) {
   if (!lease) return blocked();
   try {
     const cfg = await readJson(paths.accounts, null);
-    if (!cfg?.accounts?.length || cfg.enabled === false || cfg.dryRun) {
+    if (!cfg || cfg.enabled === false || cfg.dryRun || (!cfg.accounts?.length && !cfg.directSites?.length)) {
       return { providerId, ...outcomeOf('error', cfg?.dryRun ? 'dry-run' : 'disabled', 'Refresh blocked by configuration') };
     }
     validateConfig(cfg);
     const account = cfg.accounts.find(a => a.providerId === providerId);
-    if (!account) return outcomeOf('error', 'unknown-site', `配置里没有 ${providerId}`);
+    if (!account) {
+      const direct = (cfg.directSites ?? []).find(a => a.providerId === providerId);
+      if (direct) {
+        return { providerId, name: direct.name,
+          ...(direct.enabled === false ? outcomeOf('error', 'disabled', '站点已停用') : outcomeOf('inactive', 'direct', 'API Key 直连不参与签到')) };
+      }
+      return outcomeOf('error', 'unknown-site', `配置里没有 ${providerId}`);
+    }
     const today = accountDay(account, cfg);
     const previous = (await readJson(paths.state, null))?.accounts?.[providerId]?.checkin;
     if (account.checkinFormat !== 'quest') {
@@ -1230,19 +1246,20 @@ async function readySites(paths, pending) {
   const saved = await readJson(paths.auth, {});
   const cfg = await readJson(paths.accounts, { accounts: [] });
   validateConfig(cfg);
+  const sites = configuredSites(cfg, saved);
   const ready = [];
   for (const [id, uid] of pending) {
     const matching = Object.entries(saved).filter(([key]) => key === id || key.startsWith(id + '#'));
-    const direct = cfg.directSites?.find(a => a.providerId === id);
-    if (direct) {
+    const site = sites.find(a => siteProviderId(a) === id);
+    if (!site) continue;
+    if ((cfg.directSites ?? []).some(a => siteProviderId(a) === id)) {
       if (matching.some(([, login]) => {
-        try { return login.uid === uid && !!directBinding(login, direct); } catch { return false; }
+        try { return login.uid === uid && !!directBinding(login, site); } catch { return false; }
       })) ready.push(id);
       continue;
     }
     const login = matching[0]?.[1];
-    const site = cfg.accounts.find(a => a.providerId === id);
-    if (matching.length !== 1 || !site?.nativeProvider || site.enabled === false || login?.type !== 'oauth' ||
+    if (matching.length !== 1 || !site.nativeProvider || site.enabled === false || login?.type !== 'oauth' ||
         login.uid !== uid || identity(site).uid !== uid || login.access !== site.accessToken ||
         login.metadata?.source !== SOURCE || login.metadata?.providerId !== id ||
         login.metadata?.reference !== false || !login.metadata?.modelKey) continue;
@@ -1286,6 +1303,9 @@ async function addSiteIds(paths, load = readJson, config) {
   const accountCfg = config ?? await load(paths.accounts, { accounts: [] });
   for (const a of [...(accountCfg.accounts ?? []), ...(accountCfg.directSites ?? [])]) if (a?.providerId) used.add(a.providerId);
   const saved = paths.auth ? await load(paths.auth, {}) : {};
+  try {
+    for (const site of siteAssignments(accountCfg.accounts ?? [], saved)) used.add(siteProviderId(site));
+  } catch { /* incomplete or legacy config is validated by the caller */ }
   for (const key of Object.keys(saved)) {
     used.add(key);
     const base = key.split('#')[0];
@@ -1342,7 +1362,7 @@ async function siteAtSlot(paths, slot) {
       const cfg = await readJson(paths.accounts, { accounts: [] });
       validateConfig(cfg);
       const saved = paths.auth ? await readJson(paths.auth, {}) : {};
-      const sites = [...siteAssignments(cfg.accounts, saved), ...(cfg.directSites ?? [])].sort((a, b) => a.providerId.localeCompare(b.providerId));
+      const sites = configuredSites(cfg, saved).sort((a, b) => a.providerId.localeCompare(b.providerId));
       if (sites.length > 100) return [];
       const existing = await readJson(paths.providers, null);
       const groupIds = new Set(idsIn(existing, 'groups'));
