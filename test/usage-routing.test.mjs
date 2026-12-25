@@ -301,3 +301,80 @@ test('read-only refresh rechecks the account after unlocked I/O and discards a r
   assert.equal(result.outcome, 'error');
   assert.equal(await io.readJson(paths.state, null), null);
 });
+
+test('native preflight releases the writer, excludes same-day duplicate attempts and preserves other sites', async t => {
+  const a = { ...site('a'), checkinTime: '00:00' }, b = site('b');
+  const { claim, paths, mocks, calls } = await setup(t, [a, b]);
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  mocks['/api/user/checkin'] = async ({ id, method }) => {
+    if (method === 'POST') return ok({ quota_awarded: 25000 });
+    if (id === 'a') { started.resolve(); await finish.promise; }
+    return ok({ checked_in_today: false });
+  };
+  const work = claim(signed(a));
+  await started.promise;
+  const other = await claim(signed(b));
+  const duplicate = await io.manualCheckin(paths, 'a');
+  await io.pollAccountCheckins(paths);
+  finish.resolve();
+  assert.equal((await work).outcome, 'claimed');
+  assert.equal(other.outcome, 'claimed');
+  assert.equal(duplicate.code, 'busy');
+  const state = await io.readJson(paths.state);
+  for (const id of ['a', 'b']) {
+    assert.equal(state.accounts[id].checkin.outcome, 'success');
+    assert.equal(calls.filter(c => c.id === id && c.method === 'POST').length, 1);
+  }
+  assert.ok(!(await readdir(paths.base)).some(name => /lock|guard/.test(name)));
+});
+
+for (const source of ['native', 'manual', 'scheduled']) {
+  test(`${source} abandons pending check-in when configuration changes before submission`, async t => {
+    const a = { ...site('a'), checkinTime: '00:00' };
+    const { claim, paths, mocks, calls, save } = await setup(t, [a]);
+    mocks['/api/user/checkin'] = async ({ method }) => {
+      if (method === 'POST') return ok({ quota_awarded: 1 });
+      a.enabled = false;
+      await save();
+      return ok({ checked_in_today: false });
+    };
+    if (source === 'native') await claim(signed(a));
+    else if (source === 'manual') await io.manualCheckin(paths, 'a');
+    else await io.pollAccountCheckins(paths);
+    assert.equal(calls.filter(c => c.method === 'POST').length, 0);
+    assert.equal(await io.readJson(paths.state, null), null);
+    assert.equal(await io.readJson(paths.history, null), null);
+  });
+}
+
+test('global rounds skip reserved identities but keep the rest of the round and the pending trigger', async t => {
+  const a = { ...site('a'), noticeEnabled: false, nativeProvider: true };
+  const b = { ...site('b'), noticeEnabled: false, nativeProvider: true };
+  const { paths, claim, mocks, calls } = await setup(t, [a, b]);
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  mocks['/api/user/checkin'] = async ({ id, method }) => {
+    if (method === 'POST') return ok({ quota_awarded: 1000 });
+    if (id === 'a') { started.resolve(); await finish.promise; }
+    return ok({ checked_in_today: false });
+  };
+  const work = claim(signed(a));
+  await started.promise;
+  await io.writeJsonAtomic(paths.runNow, {});
+  await io.tick(paths);
+  const before = await io.readJson(paths.state, null);
+  finish.resolve();
+  assert.equal((await work).outcome, 'claimed');
+  assert.equal(before?.accounts?.b?.checkin?.outcome, 'success');
+  assert.deepEqual(await io.readJson(paths.runNow, null), {});
+  await io.tick(paths);
+  assert.equal(await io.readJson(paths.runNow, null), null);
+  for (const id of ['a', 'b']) assert.equal(calls.filter(c => c.id === id && c.method === 'POST').length, 1);
+});
+
+test('a legacy numeric account retains its original user ID and schedule fields', async t => {
+  const { paths, calls } = await setup(t, [{ ...site('a'), userId: '0042', checkinTime: '00:00' }]);
+  await io.pollAccountCheckins(paths);
+  const state = await io.readJson(paths.state, null);
+  assert.equal(state?.accounts?.a?.checkin?.scheduledTime, '00:00');
+  assert.equal(calls.find(c => c.method === 'POST').headers.get('New-Api-User'), '0042');
+});

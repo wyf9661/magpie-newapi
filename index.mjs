@@ -377,6 +377,7 @@ async function checkin(account, solver, today, opts = {}) {
   }
   if (account.checkinFormat === 'quest') return quest.checkin(account, solver, opts);
   const { result } = await checkinStatus(account, today, opts.signal);
+  if (opts.confirm && !await opts.confirm()) return outcomeOf('error', 'busy', '配置已变更，未提交签到');
   if (opts.readOnly || result.outcome !== 'pending') return result;
   let res;
   try {
@@ -850,10 +851,22 @@ async function recordCheckin(paths, account, outcome, source, today) {
 
 // 单站手动补签：不看签到时段、不受当日自动重试上限限制；
 // 已经拿到确定结果就不重复领取；不碰 key 同步、不碰临时额度、不关 provider。
-async function manualCheckin(paths, providerId, native) {
+// A handoff holds the per-identity reservation continuously. The writer is
+// dropped only for ordinary read-only preflight; reacquire and verify before
+// even the first POST. Never let another account's ledger updates get lost.
+function reservationName(account, today) {
+  // Older scheduler records permit numeric strings with leading zeros. Use
+  // their exact representation, without changing the login ID validator.
+  const scope = createHash('sha256').update(`${siteBase(account)}\n${account.userId}`).digest('hex');
+  return `claim-${scope}-${today}`;
+}
+
+async function manualCheckin(paths, providerId, native, scheduled) {
   providerId = assertProviderId(providerId);
-  const lease = await acquireLease(paths);
-  if (!lease) return { ...outcomeOf('error', 'busy', '调度器忙，请稍后再试'), providerId };
+  const busy = () => ({ ...outcomeOf('error', 'busy', '调度器忙，请稍后再试'), providerId });
+  let lease = await acquireLease(paths);
+  if (!lease) return busy();
+  let reservation;
   try {
     const current = await native?.();
     const cfg = current?.cfg ?? await readJson(paths.accounts, null);
@@ -863,8 +876,10 @@ async function manualCheckin(paths, providerId, native) {
     if (cfg.enabled === false || cfg.dryRun || account.enabled === false || manualOnly(account)) {
       return { ...outcomeOf('error', cfg.dryRun ? 'dry-run' : 'disabled', '签到已关闭'), providerId, name: account.name };
     }
+    if (scheduled && (JSON.stringify(account) !== JSON.stringify(scheduled.site) ||
+        JSON.stringify(cfg.schedule) !== JSON.stringify(scheduled.schedule))) return busy();
     const today = accountDay(account, cfg);
-    const state = (await readJson(paths.state, null)) ?? { accounts: {} };
+    let state = (await readJson(paths.state, null)) ?? { accounts: {} };
     state.accounts ??= {};
     const lockedPrevious = state.accounts[providerId] ?? {};
     if (lockedPrevious.checkinAttempts?.date === today && DEFINITIVE.has(lockedPrevious.checkin?.outcome)) {
@@ -875,42 +890,72 @@ async function manualCheckin(paths, providerId, native) {
       return { ...outcomeOf("already", "already", "Daily claim already recorded"), providerId, name: account.name, skipped: true };
     }
     if (native) {
-      // The host calls this hook automatically. Respect the old site clock
-      // and retry budget even when it runs before the legacy scheduler.
       const [h, m] = (account.checkinTime ?? cfg.schedule?.time ?? '00:05').split(':').map(Number);
       const zone = account.checkinTimeZone || cfg.schedule?.timeZone || 'Asia/Shanghai';
-      if (cfg.accounts.some(a => a.providerId === providerId) &&
-          minutesIn(zone) < h * 60 + m) {
+      if (cfg.accounts.some(a => a.providerId === providerId) && minutesIn(zone) < h * 60 + m) {
         return outcomeOf('waiting', 'time', '未到站点签到时间，等待原定时任务');
       }
-      if (attemptsToday(state, providerId, today) >= MAX_CHECKIN_ATTEMPTS) {
-        return outcomeOf('waiting', 'limit', '已用完今日自动签到次数');
-      }
+    }
+    if ((native || scheduled) && attemptsToday(state, providerId, today) >= MAX_CHECKIN_ATTEMPTS) {
+      return outcomeOf('waiting', 'limit', '已用完今日自动签到次数');
+    }
+    reservation = await acquireLease(paths, reservationName(account, today));
+    if (!reservation) return busy();
+    if (account.checkinFormat !== 'quest') {
+      await releaseLease(lease);
+      lease = null;
+    }
+    if (native) {
       const balance = await fetchBalance(account);
       if (String(balance.id) !== String(account.userId)) return outcomeOf('error', 'login', '账号身份不符');
     }
-    const outcome = await checkin(account, cfg.solver, today, { paths });
+    let confirmed = Boolean(lease);
+    async function confirm() {
+      lease = await acquireLease(paths);
+      if (!lease) return false;
+      const latest = await native?.();
+      const latestCfg = latest?.cfg ?? await readJson(paths.accounts, null);
+      const owner = await readJson(reservation.owner, null);
+      if (owner?.token !== reservation.token || owner.pid !== process.pid || accountDay(account, cfg) !== today ||
+          JSON.stringify(latestCfg) !== JSON.stringify(cfg) ||
+          (native && (latest?.uid !== current.uid || latest?.key !== current.key ||
+            JSON.stringify(latest.site) !== JSON.stringify(account))) || existsSync(claimPath(paths, providerId, today))) return false;
+      state = (await readJson(paths.state, null)) ?? { accounts: {} };
+      state.accounts ??= {};
+      const previous = state.accounts[providerId] ?? {};
+      confirmed = ['checkin', 'checkinAttempts', 'manualAttempts'].every(k =>
+        JSON.stringify(previous[k]) === JSON.stringify(lockedPrevious[k]));
+      return confirmed;
+    }
+    const options = lease ? { paths } : { paths, confirm };
+    const outcome = await checkin(account, cfg.solver, today, options).catch(error => {
+      if (!scheduled) throw error;
+      return outcomeOf('error', 'network', error.message);
+    });
+    if (!confirmed) return busy();
     const at = new Date().toISOString();
-    if (native) bumpAttempts(state, providerId, today);
+    if (native || scheduled) bumpAttempts(state, providerId, today);
     const entry = { ...state.accounts[providerId], name: account.name, providerId };
     entry.checkinAttempts = { date: today, n: attemptsToday(state, providerId, today) };
-    entry.checkin = { ...outcome, at, manual: !native };
-    if (!native) {
+    entry.checkin = { ...outcome, at, ...(scheduled ? { scheduledTime: account.checkinTime } : { manual: !native }) };
+    if (!native && !scheduled) {
       const seen = entry.manualAttempts;
       entry.manualAttempts = { date: today, n: (seen?.date === today ? Number(seen.n) || 0 : 0) + 1 };
     }
-    try { entry.balance = await fetchBalance(account); } catch { entry.balance = { error: '余额查询失败' }; }
+    if (!scheduled) {
+      try { entry.balance = await fetchBalance(account); } catch { entry.balance = { error: '余额查询失败' }; }
+    }
     state.accounts[providerId] = entry;
     await writeJsonAtomic(paths.state, state);
-    // 拿到确定结果就落 claim，别让 60 秒后的定时 pass 再提交一次
     if (DEFINITIVE.has(outcome.outcome)) {
       await mkdir(paths.claims, { recursive: true, mode: 0o700 }).catch(() => {});
       await writeFile(claimPath(paths, providerId, today), at, { mode: 0o600 }).catch(() => {});
     }
-    await recordCheckin(paths, account, outcome, native ? 'native' : 'manual', today);
+    await recordCheckin(paths, account, outcome, scheduled ? 'scheduled' : native ? 'native' : 'manual', today);
     return { providerId, name: account.name, at, ...outcome };
   } finally {
-    await releaseLease(lease);
+    try { await releaseLease(reservation); }
+    finally { await releaseLease(lease); }
   }
 }
 
@@ -990,6 +1035,7 @@ async function runOnceLocked(paths, reason) {
     state.lastRunAt = new Date().toISOString();
     state.lastRunReason = reason;
     state.date = today;
+    let completed = true;
 
     for (const account of cfg.accounts) {
       if (account.enabled === false) continue;
@@ -1011,8 +1057,14 @@ async function runOnceLocked(paths, reason) {
         || existsSync(claimPath(paths, account.providerId, today));
 
       if (!manualOnly(account) && !deferred && !doneToday && attemptsToday(state, account.providerId, today) < MAX_CHECKIN_ATTEMPTS) {
+        const reservation = await acquireLease(paths, reservationName(account, today));
+        if (!reservation) {
+          completed = false;
+          continue;
+        }
         try { entry.checkin = await checkin(account, cfg.solver, today, { paths }); }
         catch (e) { entry.checkin = outcomeOf("error", "network", e.message); }
+        finally { await releaseLease(reservation); }
         entry.checkin.at = new Date().toISOString();
         bumpAttempts(state, account.providerId, today);
         entry.checkinAttempts = state.accounts[account.providerId].checkinAttempts;
@@ -1031,8 +1083,8 @@ async function runOnceLocked(paths, reason) {
       log(`${account.name}: 余额=${entry.balance?.balance ?? entry.balance?.error ?? "?"} 签到=${entry.checkin?.outcome ?? "-"} key=${entry.keySync?.action}`);
       await writeJsonAtomic(paths.state, state);
     }
-    log(`本轮完成（${reason}）`);
-    return true;
+    if (completed) log(`本轮完成（${reason}）`);
+    return completed;
   } catch (e) {
     log("运行失败:", e.message);
     return false;
@@ -1047,10 +1099,6 @@ async function runOnceLocked(paths, reason) {
 // 单站签到 pass：checkinTime 到点（或当天错过补签）时单独签，claim 防重复。
 let accountCheckinRunning = false;
 async function pollAccountCheckins(paths) {
-  return withSchedulerLease(paths, () => pollAccountCheckinsLocked(paths));
-}
-
-async function pollAccountCheckinsLocked(paths) {
   if (accountCheckinRunning || running) return;
   const cfg = await readJson(paths.accounts, null);
   validateConfig(cfg);
@@ -1058,7 +1106,6 @@ async function pollAccountCheckinsLocked(paths) {
     (a) => a.enabled !== false && !manualOnly(a) && a.checkinTime);
   if (!accounts.length || cfg.enabled === false || cfg.dryRun) return;
   const timeZone = cfg.schedule?.timeZone || "Asia/Shanghai";
-  const today = todayIn(timeZone);
   const nowMin = minutesIn(timeZone);
   accountCheckinRunning = true;
   try {
@@ -1066,33 +1113,9 @@ async function pollAccountCheckinsLocked(paths) {
       const today = accountDay(account, cfg);
       const [hh, mm] = String(account.checkinTime).split(":").map(Number);
       if (nowMin < hh * 60 + mm) continue;
-      const claim = claimPath(paths, account.providerId, today);
-      if (existsSync(claim)) continue;
-
-      let state = (await readJson(paths.state, null)) ?? { accounts: {} };
-      // 今天已有确定结果（含刚手动补过的）就绝不再提交一次
-      const prevState = state.accounts?.[account.providerId];
-      if (prevState?.checkinAttempts?.date === today && DEFINITIVE.has(prevState.checkin?.outcome)) continue;
-      if (attemptsToday(state, account.providerId, today) >= MAX_CHECKIN_ATTEMPTS) continue;
-
-      const result = await checkin(account, cfg.solver, today, { paths })
-        .catch((e) => outcomeOf("error", "network", e.message));
-
-      state = (await readJson(paths.state, null)) ?? { accounts: {} };
-      state.accounts ??= {};
-      state.accounts[account.providerId] = {
-        ...(state.accounts[account.providerId] ?? { name: account.name, providerId: account.providerId }),
-        checkin: { ...result, at: new Date().toISOString(), scheduledTime: account.checkinTime },
-      };
-      bumpAttempts(state, account.providerId, today);
-      await writeJsonAtomic(paths.state, state);
-      await recordCheckin(paths, account, result, "scheduled", today);
-
-      // 只有拿到确定结果才落 claim；失败留着重试，最多 3 次
-      if (DEFINITIVE.has(result.outcome)) {
-        await mkdir(paths.claims, { recursive: true, mode: 0o700 }).catch(() => {});
-        await writeFile(claim, new Date().toISOString(), { mode: 0o600 }).catch(() => {});
-      }
+      if (existsSync(claimPath(paths, account.providerId, today))) continue;
+      const result = await manualCheckin(paths, account.providerId, null, { site: account, schedule: cfg.schedule });
+      if (!result.at) continue;
       log(`${account.name}: 单独签到（${account.checkinTime}）结果=${result.outcome}`);
       // 签到后立即刷新临时额度调度，不等下一轮 5 分钟轮询
       lastTempQuotaPoll = 0;
@@ -1133,9 +1156,9 @@ async function tick(paths) {
     const gate = await readJson(paths.accounts, null);
     if (!gate?.accounts?.length || gate.enabled === false) return;
     if (gate.dryRun) { log("[dry-run] no POST, solver, claims, key or provider writes"); return; }
+    await pollAccountCheckins(paths);
     lease = await acquireLease(paths);
     if (!lease) return;
-    await pollAccountCheckinsLocked(paths);
     const hub = hubOf(paths);
     if (Date.now() - lastProviderEnsurePoll >= 15 * 60_000) {
       lastProviderEnsurePoll = Date.now();
