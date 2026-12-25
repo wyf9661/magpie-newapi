@@ -1338,7 +1338,7 @@ async function server(input, options = {}, slot = 0) {
 
   const providerId = siteProviderId(site);
   const hub = hubOf(paths);
-  const store = accountStore(paths, readJson, providerId);
+  const store = accountStore(paths, readJson, providerId, hostManaged);
   const io = { siteJson, fetchBalance, listTokens, readTokenKey, checkinStatus, authHeaders,
     oldProvider: async id => findProvider(await readJson(paths.providers, null), id),
     ledger: async id => (await readJson(paths.state, null))?.accounts?.[id],

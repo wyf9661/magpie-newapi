@@ -1,3 +1,4 @@
+import { flight } from './flight.mjs';
 import { modelKey } from './accounts.mjs';
 import { assertBinding, hasRoute } from './hub.mjs';
 import { syncExisting } from './login.mjs';
@@ -24,30 +25,48 @@ export function createBindings(store, io) {
   }
 
   async function resolve(auth, { discover = false, refresh = false, signal } = {}) {
+    signal?.throwIfAborted();
     const context = await store.resolve(auth);
+    signal?.throwIfAborted();
     const { site, uid } = context;
     if (!auth.metadata.reference || !context.enabled || site.routeEnabled === false) {
+      known.get(uid)?.pending?.cancel();
       known.delete(uid);
       return context;
     }
     let entry = known.get(uid);
-    if (!unchanged(entry, context)) { known.delete(uid); entry = null; }
+    if (!unchanged(entry, context)) {
+      entry?.pending?.cancel();
+      known.delete(uid);
+      entry = null;
+    }
     if (discover && !entry?.pending && (!entry || refresh || Date.now() >= entry.until)) {
       const previous = entry?.tokenId;
       entry = { site, tokenId: previous, until: 0 };
       known.set(uid, entry);
-      entry.pending = lookup(site, signal).then(result => {
-        if (signal?.aborted || (previous && result.tokenId !== previous)) return;
-        entry.tokenId = result.tokenId;
-        entry.key = result.key;
-      }).catch(() => {}).finally(() => {
+      entry.pending = flight(15_000, async shared => {
+        const result = await lookup(site, shared).catch(() => null);
+        shared.throwIfAborted();
+        const latest = await store.resolve(auth);
+        if (!latest.enabled || latest.site.routeEnabled === false || !unchanged(entry, latest)) throw new Error('binding changed');
+        return previous && result?.tokenId !== previous ? null : result;
+      }, result => {
+        if (result) {
+          entry.tokenId = result.tokenId;
+          entry.key = result.key;
+        }
         entry.until = Date.now() + (entry.key ? 30 : 5) * 60_000;
         delete entry.pending;
-      });
+      }, () => { if (known.get(uid) === entry) known.delete(uid); });
     }
-    if (entry?.pending) await entry.pending;
+    if (entry?.pending) await entry.pending.wait(signal);
+    signal?.throwIfAborted();
     if (!entry?.key || entry !== known.get(uid) || Date.now() >= entry.until) return context;
     return { ...context, key: entry.key, routable: true };
   }
-  return { resolve };
+  function invalidate() {
+    for (const entry of known.values()) entry.pending?.cancel();
+    known.clear();
+  }
+  return { resolve, invalidate };
 }

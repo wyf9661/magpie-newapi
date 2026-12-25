@@ -111,7 +111,7 @@ export function signInRecord(site, { key, tokenId, legacyId, reference = false }
     access: reference ? `local:${uid}` : site.accessToken, metadata };
 }
 
-export function accountStore(paths, readJson, expectedProviderId) {
+export function accountStore(paths, readJson, expectedProviderId, requireSaved = false) {
   async function config() {
     const cfg = await readJson(paths.accounts, { accounts: [] });
     validateConfig(cfg);
@@ -129,6 +129,18 @@ export function accountStore(paths, readJson, expectedProviderId) {
     const assigned = legacy && siteAssignments(cfg.accounts, saved).find(a => identity(a).uid === auth.uid);
     const providerId = assigned && siteProviderId(assigned);
     const oldUnscoped = m.providerId == null && providerId === LEGACY_PROVIDER;
+    // A retained loader can outlive logout. Standalone callers need not use a
+    // host store, but once bound to one they cannot fall back to stale inputs.
+    const records = Object.entries(saved).filter(([id]) => id === providerId || id.startsWith(providerId + '#'));
+    if (records.length) requireSaved = true;
+    if (requireSaved) {
+      const record = records[0]?.[1];
+      if (records.length !== 1 || record?.uid !== auth.uid || record.access !== auth.access ||
+          identity(record.metadata).uid !== auth.uid ||
+          ['source', 'providerId', 'legacyId', 'reference', 'modelKey', 'tokenId'].some(k => record.metadata[k] !== m[k])) {
+        throw new Error('login changed');
+      }
+    }
     if (!legacy || !assigned || (m.providerId !== providerId && !oldUnscoped) ||
         (expectedProviderId && providerId !== expectedProviderId) ||
         (m.legacyId && legacy.providerId !== m.legacyId) ||
@@ -144,7 +156,7 @@ export function accountStore(paths, readJson, expectedProviderId) {
     validateConfig({ accounts: [site] });
     const key = m.reference ? null : modelKey(m.modelKey, site.accessToken);
     const enabled = cfg.enabled !== false && !cfg.dryRun && site.enabled !== false;
-    return { cfg, site, uid: auth.uid, enabled, key, routable: !!key && enabled && site.routeEnabled !== false,
+    return { cfg, site, uid: auth.uid, tokenId: m.tokenId, reference: m.reference, enabled, key, routable: !!key && enabled && site.routeEnabled !== false,
       checkable: enabled && !manualOnly(site) };
   }
 

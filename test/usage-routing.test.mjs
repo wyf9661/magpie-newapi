@@ -241,3 +241,44 @@ test('temporary balance enforces threshold and expiry during listing and after l
   assert.deepEqual(await list(auth), {}); await assert.rejects(dispatch(siteLoader, 'common'));
   assert.ok(calls.every(c => c.method === 'GET'));
 });
+
+test('reference discovery serves surviving readers after leader cancellation', async t => {
+  const { hooks, refs, calls, mocks } = await setup(t);
+  const [auth] = await refs();
+  const leader = new AbortController();
+  const ready = Promise.withResolvers(), resume = Promise.withResolvers();
+  mocks['/api/user/self'] = async () => {
+    ready.resolve();
+    await resume.promise;
+    return ok({ id: 42, quota: 500000 });
+  };
+  const read = signal => hooks[0].provider.models({}, { auth, signal });
+  const first = read(leader.signal);
+  await ready.promise;
+  const second = read();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  leader.abort();
+  resume.resolve();
+  assert.deepEqual(await first, {});
+  assert.deepEqual(Object.keys(await second), ['common', 'only-a']);
+  assert.equal(calls.filter(c => c.path === '/api/user/self').length, 1);
+  assert.equal(calls.filter(c => c.path === '/v1/models').length, 1);
+});
+
+for (const change of ['logout', 'replace', 'proxy']) {
+  test(`discard directory after ${change} on disk without another listing`, async t => {
+    const a = site('a'), auth = signed(a);
+    const { mocks, list, save, paths } = await setup(t, [a], { a: auth });
+    mocks['/v1/models'] = async () => {
+      if (change === 'proxy') {
+        a.proxy = 'http://proxy.example:8080';
+        await save();
+      } else {
+        await io.writeJsonAtomic(paths.auth, change === 'logout' ? {} : { a: { ...auth, access: 'other-fixture' } });
+      }
+      return ok(['obsolete']);
+    };
+    assert.deepEqual(await list(auth), {});
+    if (change !== 'proxy') assert.deepEqual(await list(auth), {});
+  });
+}

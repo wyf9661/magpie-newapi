@@ -1,12 +1,20 @@
 import { createHash } from 'node:crypto';
 import { siteBase } from './core.mjs';
+import { flight } from './flight.mjs';
 
 const SDK = '@ai-sdk/openai-compatible';
 const ENDPOINTS = new Set(['/chat/completions', '/responses', '/responses/compact', '/embeddings', '/messages', '/messages/count_tokens']);
 const TTL = 5 * 60_000;
 const unavailable = () => new Error('该账号未提供此模型或当前不可路由，请刷新模型目录。');
 const baseOf = context => `${siteBase(context.site)}/v1`;
-const fingerprint = context => createHash('sha256').update(context.key).digest('hex');
+
+function fingerprint(context) {
+  return createHash('sha256').update(JSON.stringify([
+    context.uid, context.site.providerId, context.site.siteUrl, context.site.userId,
+    context.site.accessToken, context.site.apiKey, context.site.proxy ?? '',
+    context.site.tokenId, context.tokenId, context.key, context.reference === true,
+  ])).digest('hex');
+}
 
 export function catalog(rows, context, providerId) {
   if (!Array.isArray(rows)) throw unavailable();
@@ -23,10 +31,18 @@ export function catalog(rows, context, providerId) {
   return models;
 }
 
-// Magpie may keep a loader across listings. Only this signed-in site's
-// successful directory may authorize a request.
+// Directory reads have a shared timeout and transport signal, but each caller
+// owns only its wait. Fresh identity generations never publish stale results.
 export function createRouting(store, temporary, providerId) {
   const cache = new Map();
+  let generation = 0;
+  function invalidate() {
+    generation++;
+    for (const entry of cache.values()) entry.request?.cancel();
+    cache.clear();
+    store.invalidate?.();
+  }
+
   function current(context) {
     if (!context.routable) return null;
     const entry = cache.get(context.uid);
@@ -42,43 +58,56 @@ export function createRouting(store, temporary, providerId) {
     return q?.available > 0 && q.available >= threshold && Date.parse(q.expiresAt) > Date.now();
   }
 
-  async function directory(context, signal, force = false) {
-    if (!await eligible(context, signal)) return null;
+  async function directory(context, auth, signal, epoch, force = false) {
+    signal?.throwIfAborted();
+    if (epoch !== generation || !await eligible(context, signal)) return null;
+    signal?.throwIfAborted();
+    if (epoch !== generation) return null;
+    const binding = fingerprint(context);
     const previous = current(context);
     if (!force && previous && Date.now() < previous.until) return previous.models;
-    if (previous?.request) return previous.request;
-    const entry = { binding: fingerprint(context), until: 0 };
-    cache.set(context.uid, entry);
-    const timeout = AbortSignal.timeout(9000);
-    entry.request = (async () => {
+    if (previous?.request) return previous.request.wait(signal);
+    cache.get(context.uid)?.request?.cancel();
+    const entry = { binding, until: 0 };
+    const pending = flight(9000, async shared => {
       const response = await fetch(`${baseOf(context)}/models`, {
-        method: 'GET', ...(context.site.proxy ? { proxy: context.site.proxy } : {}), headers: { Accept: 'application/json', Authorization: `Bearer ${context.key}` },
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'error',
+        method: 'GET', ...(context.site.proxy ? { proxy: context.site.proxy } : {}),
+        headers: { Accept: 'application/json', Authorization: `Bearer ${context.key}` },
+        signal: shared, redirect: 'error',
       });
       if (!response.ok) throw unavailable();
       const doc = await response.json();
       if (doc?.success === false || doc?.error) throw unavailable();
-      const models = catalog(doc?.data ?? doc?.models ?? doc, context, providerId);
-      if (cache.get(context.uid) !== entry || signal?.aborted) throw unavailable();
+      shared.throwIfAborted();
+      const latest = await store.resolve(auth, { signal: shared });
+      if (!latest.routable || fingerprint(latest) !== binding || cache.get(context.uid) !== entry) throw unavailable();
+      return catalog(doc?.data ?? doc?.models ?? doc, latest, providerId);
+    }, models => {
+      if (cache.get(context.uid) !== entry) return;
       entry.models = models;
       entry.until = Date.now() + TTL;
-      return models;
-    })();
-    try { return await entry.request; }
-    catch {
+      delete entry.request;
+    }, () => {
       if (cache.get(context.uid) === entry) cache.delete(context.uid);
-      throw unavailable();
-    } finally { delete entry.request; }
+    });
+    entry.request = pending;
+    cache.set(context.uid, entry);
+    return pending.wait(signal);
   }
 
   async function models(_provider, { auth, signal, refresh } = {}) {
-    if (!auth) return {};
+    if (!auth) {
+      invalidate();
+      return {};
+    }
+    const epoch = generation;
     try {
       const short = AbortSignal.timeout(15_000);
       const budget = signal ? AbortSignal.any([signal, short]) : short;
       const context = await store.resolve(auth, { discover: true, refresh, signal: budget });
-      const list = await directory(context, budget, refresh === true);
-      return list ? Object.fromEntries(list) : {};
+      const list = await directory(context, auth, budget, epoch, refresh === true);
+      return list && epoch === generation && !budget.aborted && current(context)?.models === list
+        ? Object.fromEntries(list) : {};
     } catch {
       // A thrown listing can mean "all models" to the host. Explicitly empty.
       return {};
@@ -86,7 +115,9 @@ export function createRouting(store, temporary, providerId) {
   }
 
   async function loader(getAuth) {
-    const original = await store.resolve(await getAuth(), { discover: true, signal: AbortSignal.timeout(12_000) });
+    const epoch = generation;
+    const firstAuth = await getAuth();
+    const original = await store.resolve(firstAuth, { discover: true, signal: AbortSignal.timeout(12_000) });
     const baseURL = baseOf(original);
     return { baseURL, async fetch(url, init = {}) {
       let body, target;
@@ -98,14 +129,16 @@ export function createRouting(store, temporary, providerId) {
       const endpoint = target.href.slice(baseURL.length);
       if (init.method !== 'POST' || !target.href.startsWith(baseURL) || !ENDPOINTS.has(endpoint) ||
           typeof body?.model !== 'string') throw unavailable();
-      const context = await store.resolve(await getAuth(), { discover: true, signal: init.signal });
+      const auth = await getAuth();
+      const context = await store.resolve(auth, { discover: true, signal: init.signal });
       if (!context.routable || context.uid !== original.uid || baseOf(context) !== baseURL ||
           !original.routable || context.key !== original.key) throw unavailable();
-      const list = await directory(context, init.signal);
+      const list = await directory(context, auth, init.signal, epoch);
       if (!list?.has(body.model)) throw unavailable();
       const latest = await store.resolve(await getAuth());
-      if (!latest.routable || latest.uid !== context.uid || latest.key !== context.key ||
-          current(latest)?.models !== list || !await eligible(latest, init.signal)) throw unavailable();
+      if (!latest.routable || latest.uid !== context.uid || fingerprint(latest) !== fingerprint(context) ||
+          !await eligible(latest, init.signal) || epoch !== generation || current(latest)?.models !== list) throw unavailable();
+      init.signal?.throwIfAborted();
       const incoming = new Headers(init.headers);
       const headers = new Headers({ 'Content-Type': 'application/json', Authorization: `Bearer ${latest.key}` });
       for (const name of ['accept', 'anthropic-version', 'anthropic-beta', 'openai-beta']) {
