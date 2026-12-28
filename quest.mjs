@@ -9,7 +9,7 @@ import { checkinBase, formBody, loginConfigured, timeoutSignal } from './core.mj
 
 // 宿主能力由 index.mjs 注入：本模块不碰调度、账本或 magpie CLI。
 export function createQuest(io) {
-  const { UA, httpJson, outcomeOf, sitekeyOf, solveTurnstile, readJson, writeJsonAtomic, validateConfig, log } = io;
+  const { UA, httpJson, outcomeOf, sitekeyOf, solveTurnstile, solverFailureOutcome, readJson, writeJsonAtomic, validateConfig, log } = io;
 
   const QUEST_PAGE = '/quest/';
 
@@ -115,6 +115,11 @@ export function createQuest(io) {
     return /(?:^|\s)id\s*=\s*(?:"site-login"|'site-login'|site-login)(?=[\s>]|$)/i.test(String(html ?? ''));
   }
 
+  function uncertainSubmission(message) {
+    return outcomeOf('pending', 'verify-pending',
+      `签到提交结果未确认；${message}。下次自动重试会先只读核对状态，不会直接重复提交`);
+  }
+
   async function questCheckinOnce(account, solver, opts = {}) {
     const base = checkinBase(account);
     const pageUrl = base + QUEST_PAGE;
@@ -142,37 +147,43 @@ export function createQuest(io) {
     const sitekey = form.sitekey;
     if (!sitekey) return outcomeOf('captcha', 'verify', '签到页没有 Turnstile sitekey，请到站点手动签到');
     if (!solver?.enabled || !solver.baseUrl) return outcomeOf('captcha', 'verify', '站点要求 Turnstile，但未配置求解器，请到站点手动签到');
-    const token = await solveTurnstile(solver, pageUrl, sitekey, opts.signal);
-    if (!token) return outcomeOf('captcha', 'verify', 'Turnstile 求解失败，请到站点手动完成验证');
+    const solved = await solveTurnstile(solver, pageUrl, sitekey, opts.signal);
+    if (!solved.token) return solverFailureOutcome(solved.failure);
+    const token = solved.token;
     const body = formBody({ ...form.fields, 'cf-turnstile-response': token });
     const postHeaders = { 'Content-Type': 'application/x-www-form-urlencoded', Origin: origin, Referer: pageUrl };
     let res;
     try {
       res = await questFetch(account, actionUrl, { method: 'POST', body, headers: postHeaders, signal: opts.signal });
-    } catch { return outcomeOf('error', 'network', '签到请求未完成，请先检查站点记录'); }
-    if (res.status === 401) return outcomeOf('error', 'login', '签到提交被拒绝（未登录），需要更新 check-in cookie');
-    if (res.status === 403 || res.status === 429) return outcomeOf('captcha', 'verify', '签到页拒绝了本次提交，请到站点手动签到');
-    if (!(res.status >= 200 && res.status < 400)) return outcomeOf('error', 'error', `签到请求返回 http ${res.status}`);
+    } catch { return uncertainSubmission('签到请求中断'); }
+    if (res.status === 401) return uncertainSubmission('签到提交后返回 401，结果未能确认');
+    if (res.status === 403) return outcomeOf('captcha', 'site-rejected', 'Turnstile token 已提交，但站点仍拒绝本次签到，请手动核对');
+    if (res.status === 429) return outcomeOf('captcha', 'verify', '签到页拒绝了本次提交，请到站点手动签到');
+    if (!(res.status >= 200 && res.status < 400)) {
+      return res.status >= 500
+        ? uncertainSubmission(`签到站返回 http ${res.status}`)
+        : outcomeOf('error', 'error', `签到请求返回 http ${res.status}`);
+    }
     let after = res;
     for (let hop = 0; hop < 2 && after.status >= 300 && after.status < 400 && after.location; hop += 1) {
       let next;
       try { next = new URL(after.location, actionUrl).toString(); } catch { next = null; }
-      if (!next || new URL(next).origin !== origin) return outcomeOf('error', 'shape', '签到后跳到了别的站点，未确认结果');
-      const keepPost = after.status === 307 || after.status === 308;
+      if (!next || new URL(next).origin !== origin) return uncertainSubmission('签到后跳转目标无法核对');
+      if (after.status === 307 || after.status === 308) {
+        return uncertainSubmission(`签到已提交，站点要求 ${after.status} 重发 POST；为避免重复领取未自动重发`);
+      }
       try {
-        after = keepPost
-          ? await questFetch(account, next, { method: 'POST', body, headers: postHeaders, signal: opts.signal })
-          : await questFetch(account, next, { signal: opts.signal });
-      } catch { return outcomeOf('error', 'network', '签到已提交，确认页请求未完成，请到站点核对'); }
+        after = await questFetch(account, next, { signal: opts.signal });
+      } catch { return uncertainSubmission('签到已提交，但确认页请求中断'); }
     }
-    if (after.status >= 300 && after.status < 400) return outcomeOf('error', 'shape', `签到提交后仍在跳转（http ${after.status}），请到站点核对`);
+    if (after.status >= 300 && after.status < 400) return uncertainSubmission(`签到已提交，但确认页仍在跳转（http ${after.status}）`);
     if (after.status >= 200 && after.status < 300) {
       const signedAfter = questSigned(after.text);
       if (signedAfter) return outcomeOf('success', 'success', '签到成功', questReward(account, signedAfter.usd));
-      if (questLoginWall(after.text)) return outcomeOf('error', 'login', '签到提交后回到了登录页，需要更新 check-in cookie');
-      return outcomeOf('error', 'shape', '签到已提交，但没有看到确认结果，请到站点核对');
+      if (questLoginWall(after.text)) return uncertainSubmission('签到已提交，但确认页回到了登录页面');
+      return uncertainSubmission('已收到签到响应，但页面没有明确显示完成状态');
     }
-    return outcomeOf('error', 'shape', `签到提交后确认页返回 http ${after.status}，请到站点核对`);
+    return uncertainSubmission(`确认页返回 http ${after.status}`);
   }
 
   // ---------------------------------------------------------------------------
@@ -214,8 +225,9 @@ export function createQuest(io) {
     let token = '';
     if (sitekey) {
       if (!solver?.enabled || !solver.baseUrl) return null;
-      token = await solveTurnstile(solver, `${base}/`, sitekey, opts.signal);
-      if (!token) return null;
+      const solved = await solveTurnstile(solver, `${base}/`, sitekey, opts.signal);
+      if (!solved.token) return { failure: solverFailureOutcome(solved.failure) };
+      token = solved.token;
     }
     let login;
     try {
@@ -272,18 +284,20 @@ export function createQuest(io) {
       if (!saved) log(`${account.name ?? account.providerId}: 新的 quest cookie 未写回 accounts.json`);
     };
     if (!hasCookie && loginConfigured(account)) {
-      const cookie = await questRelogin(account, solver, opts);
-      if (!cookie) return outcomeOf('error', 'login', '签到会话缺失，自动登录未成功，请到站点手动签到');
-      await persist(cookie);
+      const login = await questRelogin(account, solver, opts);
+      if (login?.failure) return login.failure;
+      if (!login) return outcomeOf('error', 'login', '签到会话缺失，自动登录未成功，请到站点手动签到');
+      await persist(login);
       // A freshly issued session must not trigger a second login in the same run.
-      return attempt(cookie);
+      return attempt(login);
     }
     const outcome = await attempt();
     if (outcome.code !== 'login' || !loginConfigured(account)) return outcome;
-    const cookie = await questRelogin(account, solver, opts);
-    if (!cookie) return outcome;
-    await persist(cookie);
-    return attempt(cookie);
+    const login = await questRelogin(account, solver, opts);
+    if (login?.failure) return login.failure;
+    if (!login) return outcome;
+    await persist(login);
+    return attempt(login);
   }
 
   return { checkin: questCheckin };

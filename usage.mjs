@@ -96,7 +96,9 @@ export function createUsage(store, io) {
         if (again.uid !== c.uid || !again.checkable) throw new Error();
         return again;
       });
-      const outcome = result.skipped && result.outcome === 'success' ? 'done' : outcomes[result.outcome] ?? 'failed';
+      const outcome = result.skipped && result.outcome === 'success' ? 'done'
+        : result.outcome === 'pending' && result.code === 'verify-pending' ? 'waiting'
+          : outcomes[result.outcome] ?? 'failed';
       return { outcome, message: result.message, credit: Math.max(0, result.rewardQuota ?? 0) / unit(c.site) };
     } catch { return { outcome: 'failed', message: '未能确认账号或签到结果，请检查站点记录' }; }
   }

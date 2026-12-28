@@ -196,6 +196,51 @@ test('failed Turnstile retry keeps the real status classification', async () => 
   });
 });
 
+test('solver HTTP failure reports a safe stage and status without echoing response bodies', async () => {
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    if (u.host === 'site.example') {
+      if (u.pathname === '/api/user/checkin' && method === 'GET') return json({ success: true, data: { stats: { checked_in_today: false } } });
+      if (u.pathname === '/api/user/checkin' && method === 'POST') return json({ success: false, message: 'Turnstile token 为空' });
+      if (u.pathname === '/api/status') return json({ success: true, data: { turnstile_site_key: '0x4AAAAAA' } });
+    }
+    if (u.host === 'cf-solver:3000') {
+      if (u.pathname === '/solve') return json({ detail: 'private solver response body' }, 503);
+      if (u.pathname === '/createTask' || u.pathname === '/turnstile') return json({ detail: 'private fallback response body' }, 404);
+    }
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(account, solver, '2026-12-23');
+    assert.equal(result.outcome, 'captcha');
+    assert.equal(result.code, 'solver-http');
+    assert.match(result.message, /\/solve.*503/);
+    assert.doesNotMatch(result.message, /private|solver-key|0x4AAAAAA/);
+  });
+});
+
+test('site rejection after a solver token is classified separately from solver outage', async () => {
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    if (u.host === 'site.example') {
+      if (u.pathname === '/api/user/checkin' && method === 'GET') return json({ success: true, data: { stats: { checked_in_today: false } } });
+      if (u.pathname === '/api/user/checkin' && method === 'POST' && !u.search) return json({ success: false, message: 'Turnstile token 为空' });
+      if (u.pathname === '/api/user/checkin' && method === 'POST' && u.search) return json({ success: false, message: 'Turnstile token 校验失败' });
+      if (u.pathname === '/api/status') return json({ success: true, data: { turnstile_site_key: '0x4AAAAAA' } });
+    }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return json({ token: 'fixture-solved-token' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return json({ detail: 'Not Found' }, 404);
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(account, solver, '2026-12-23');
+    assert.equal(result.outcome, 'captcha');
+    assert.equal(result.code, 'site-rejected');
+    assert.match(result.message, /站点拒绝了求解结果/);
+    assert.doesNotMatch(result.message, /fixture-solved-token|solver-key/);
+  });
+});
+
 test('empty solver apiKey is accepted for unauthenticated self-hosted solvers', () => {
   assert.doesNotThrow(() => api.validateConfig({ accounts: [account], solver: { enabled: true, baseUrl: 'http://cf-solver:3000', apiKey: '' } }));
   assert.doesNotThrow(() => api.validateConfig({ accounts: [account], solver: { enabled: true, baseUrl: 'http://cf-solver:3000', apiKey: null } }));

@@ -24,6 +24,7 @@ import { NEWAPI_ICON, accountLabel, accountText, siteLabel } from './presentatio
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const MAGPIE_BIN = process.env.MAGPIE_BIN || "/opt/magpie/bin/magpie";
 const MAX_CHECKIN_ATTEMPTS = 3;
+const VERIFY_PENDING_BACKOFF_MS = 15 * 60_000;
 const ADD_SITE_ID = 'newapi-add';
 
 const log = (...a) => console.log("[newapi-checkin]", ...a);
@@ -196,87 +197,138 @@ function isTurnstileRequired(message) {
     (text.includes("turnstile") && (text.includes("token") || text.includes("校验") || text.includes("验证") || text.includes("verif")));
 }
 
+function solverStageName(stage) {
+  return ({ solve: '/solve', create: '/createTask', poll: 'task poll', turnstile: '/turnstile', result: '/result' })[stage] ?? 'solver';
+}
+
+function solverFailureOutcome(failure) {
+  const stage = solverStageName(failure?.stage);
+  if (failure?.code === 'timeout') return outcomeOf('captcha', 'solver-timeout', 'Turnstile 求解失败：求解超时，未取得 token');
+  if (failure?.code === 'cancelled') return outcomeOf('captcha', 'solver-cancelled', 'Turnstile 求解失败：本次求解已取消');
+  if (failure?.code === 'network') return outcomeOf('captcha', 'solver-network', `Turnstile 求解失败：求解器 ${stage} 连接失败`);
+  if (failure?.code === 'http') return outcomeOf('captcha', 'solver-http', `Turnstile 求解失败：求解器 ${stage} 返回 HTTP ${failure.status}`);
+  if (failure?.code === 'rejected') return outcomeOf('captcha', 'solver-rejected', `Turnstile 求解失败：求解器 ${stage} 拒绝了任务`);
+  if (failure?.code === 'empty-token') return outcomeOf('captcha', 'solver-empty-token', `Turnstile 求解失败：求解器 ${stage} 未返回 token`);
+  if (failure?.code === 'config') return outcomeOf('captcha', 'solver-config', 'Turnstile 求解失败：求解器配置无效');
+  return outcomeOf('captcha', 'solver-unavailable', 'Turnstile 求解失败，未取得 token');
+}
+
 async function solveTurnstile(solver, pageUrl, sitekey, signal) {
-  if (!solver?.enabled || !solver.baseUrl) return null;
+  if (!solver?.enabled || !solver.baseUrl) return { token: null, failure: { code: 'config', stage: 'solve' } };
   let baseUrl;
-  try { baseUrl = endpointBase(solver.baseUrl, "solver URL", true); } catch { return null; }
-  const apiKey = solver.apiKey ?? "";
+  try { baseUrl = endpointBase(solver.baseUrl, 'solver URL', true); }
+  catch { return { token: null, failure: { code: 'config', stage: 'solve' } }; }
+  const apiKey = solver.apiKey ?? '';
   const timeoutMs = Math.min(180, Math.max(15, Number(solver.timeoutSeconds) || 60)) * 1000;
   const deadline = Date.now() + timeoutMs;
   const remaining = () => deadline - Date.now();
   const pause = (ms) => sleep(Math.max(0, Math.min(ms, remaining())));
   const outOfBudget = () => Boolean(signal?.aborted) || remaining() <= 0;
+  let failure = null;
+  let activeStage = 'solve';
+  const remember = (next) => {
+    const priority = (item) => item.code === 'cancelled' ? 7 : item.code === 'timeout' ? 6
+      : item.code === 'http' && item.status >= 500 ? 5 : item.code === 'http' ? 4
+        : item.code === 'rejected' ? 3 : item.code === 'network' ? 2 : 1;
+    if (!failure || priority(next) > priority(failure)) failure = next;
+  };
+  const budgetFailure = (stage) => ({ code: signal?.aborted ? 'cancelled' : 'timeout', stage });
+  const tryHttp = async (stage, url, options) => {
+    activeStage = stage;
+    try {
+      const result = await httpJson(url, options);
+      if (result.status < 200 || result.status >= 300) {
+        remember({ code: 'http', stage, status: result.status });
+        return null;
+      }
+      return result;
+    } catch {
+      remember({ code: signal?.aborted ? 'cancelled' : 'network', stage });
+      return null;
+    }
+  };
 
   // 1) 同步 /solve
   if (!outOfBudget()) {
-    try {
-      const { status, data } = await httpJson(`${baseUrl}/solve`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-API-Key": apiKey },
-        body: { url: pageUrl, sitekey, timeout: Math.ceil(timeoutMs / 1000) },
-        timeoutMs: remaining() + 3000,
-        signal,
-      });
-      if (status === 200 && typeof data?.token === "string" && data.token) return data.token;
-    } catch { /* 降级 */ }
+    const result = await tryHttp('solve', `${baseUrl}/solve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey },
+      body: { url: pageUrl, sitekey, timeout: Math.ceil(timeoutMs / 1000) },
+      timeoutMs: remaining() + 3000,
+      signal,
+    });
+    if (result) {
+      if (typeof result.data?.token === 'string' && result.data.token) return { token: result.data.token, failure: null };
+      remember({ code: result.data?.errorId ? 'rejected' : 'empty-token', stage: 'solve' });
+    }
   }
 
   // 2) createTask + getTaskResult
   if (!outOfBudget()) {
-    try {
-      const created = await httpJson(`${baseUrl}/createTask`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: { clientKey: apiKey, task: { type: "TurnstileTaskProxyless", websiteURL: pageUrl, websiteKey: sitekey } },
-        timeoutMs: remaining(),
-        signal,
-      });
-      const taskId = created.data?.taskId;
-      if (created.status === 200 && taskId && !created.data?.errorId) {
-        while (!outOfBudget()) {
-          await pause(1500);
-          if (outOfBudget()) break;
-          const poll = await httpJson(`${baseUrl}/getTaskResult`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: { clientKey: apiKey, taskId },
-            timeoutMs: Math.max(1000, remaining()),
-            signal,
-          }).catch(() => null);
-          if (poll?.data?.errorId) break;
-          if (poll?.data?.status === "ready" && poll.data.solution?.token) return poll.data.solution.token;
+    const created = await tryHttp('create', `${baseUrl}/createTask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { clientKey: apiKey, task: { type: 'TurnstileTaskProxyless', websiteURL: pageUrl, websiteKey: sitekey } },
+      timeoutMs: remaining(),
+      signal,
+    });
+    const taskId = created?.data?.taskId;
+    if (created && taskId && !created.data?.errorId) {
+      while (!outOfBudget()) {
+        await pause(1500);
+        if (outOfBudget()) break;
+        const poll = await tryHttp('poll', `${baseUrl}/getTaskResult`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: { clientKey: apiKey, taskId },
+          timeoutMs: Math.max(1000, remaining()),
+          signal,
+        });
+        if (!poll) break;
+        if (poll.data?.errorId) { remember({ code: 'rejected', stage: 'poll' }); break; }
+        if (poll.data?.status === 'ready') {
+          if (typeof poll.data.solution?.token === 'string' && poll.data.solution.token) {
+            return { token: poll.data.solution.token, failure: null };
+          }
+          remember({ code: 'empty-token', stage: 'poll' });
+          break;
         }
       }
-    } catch { /* 降级 */ }
+    } else if (created) {
+      remember({ code: created.data?.errorId ? 'rejected' : 'empty-token', stage: 'create' });
+    }
   }
 
   // 3) GET /turnstile → /result
   if (!outOfBudget()) {
-    try {
-      const q = new URLSearchParams({ url: pageUrl, sitekey, timeout: String(Math.ceil(timeoutMs / 1000)) });
-      const created = await httpJson(`${baseUrl}/turnstile?${q}`, {
-        headers: { "X-API-Key": apiKey },
-        timeoutMs: remaining(),
-        signal,
-      });
-      const taskId = created.data?.taskId;
-      if (created.status >= 200 && created.status < 300 && taskId && !created.data?.errorId) {
-        while (!outOfBudget()) {
-          await pause(1000);
-          if (outOfBudget()) break;
-          const poll = await httpJson(`${baseUrl}/result?id=${encodeURIComponent(taskId)}`, {
-            headers: { "X-API-Key": apiKey },
-            timeoutMs: Math.max(1000, remaining()),
-            signal,
-          }).catch(() => null);
-          if (poll?.data?.errorId) break;
-          const solution = poll?.data?.solution ?? poll?.data;
-          if (poll?.status >= 200 && poll.status < 300 && solution?.token) return solution.token;
-        }
+    const q = new URLSearchParams({ url: pageUrl, sitekey, timeout: String(Math.ceil(timeoutMs / 1000)) });
+    const created = await tryHttp('turnstile', `${baseUrl}/turnstile?${q}`, {
+      headers: { 'X-API-Key': apiKey },
+      timeoutMs: remaining(),
+      signal,
+    });
+    const taskId = created?.data?.taskId;
+    if (created && taskId && !created.data?.errorId) {
+      while (!outOfBudget()) {
+        await pause(1000);
+        if (outOfBudget()) break;
+        const poll = await tryHttp('result', `${baseUrl}/result?id=${encodeURIComponent(taskId)}`, {
+          headers: { 'X-API-Key': apiKey },
+          timeoutMs: Math.max(1000, remaining()),
+          signal,
+        });
+        if (!poll) break;
+        if (poll.data?.errorId) { remember({ code: 'rejected', stage: 'result' }); break; }
+        const solution = poll.data?.solution ?? poll.data;
+        if (typeof solution?.token === 'string' && solution.token) return { token: solution.token, failure: null };
+        if (poll.data?.status === 'ready') { remember({ code: 'empty-token', stage: 'result' }); break; }
       }
-    } catch { /* 全部失败 */ }
+    } else if (created) {
+      remember({ code: created.data?.errorId ? 'rejected' : 'empty-token', stage: 'turnstile' });
+    }
   }
-  return null;
+  if (outOfBudget()) failure = budgetFailure(activeStage);
+  return { token: null, failure: failure ?? { code: 'unavailable', stage: 'solver' } };
 }
 
 async function sitekeyOf(account, signal) {
@@ -325,7 +377,7 @@ function classifyFailure(status, message, data, responseText = "") {
 }
 
 // quest 模块只需要这些宿主能力；实例在模块级，签到与只读查询共用同一个。
-const quest = createQuest({ UA, httpJson, outcomeOf, sitekeyOf, solveTurnstile, readJson, writeJsonAtomic, validateConfig, log });
+const quest = createQuest({ UA, httpJson, outcomeOf, sitekeyOf, solveTurnstile, solverFailureOutcome, readJson, writeJsonAtomic, validateConfig, log });
 
 async function checkinStatus(account, today, signal) {
   if (account.checkinFormat === 'quest') {
@@ -400,9 +452,10 @@ async function checkin(account, solver, today, opts = {}) {
 
   if (isTurnstileRequired(message) && solver?.enabled && solver.baseUrl) {
     const sitekey = await sitekeyOf(account, opts.signal);
-    if (!sitekey) return outcomeOf("captcha", "verify", "站点要求 Turnstile，但取不到 sitekey");
-    const token = await solveTurnstile(solver, `${checkinBase(account)}/`, sitekey, opts.signal);
-    if (!token) return outcomeOf("captcha", "verify", "Turnstile 求解失败，请到站点手动完成验证");
+    if (!sitekey) return outcomeOf('captcha', 'solver-sitekey', '站点要求 Turnstile，但取不到 sitekey');
+    const solved = await solveTurnstile(solver, `${checkinBase(account)}/`, sitekey, opts.signal);
+    if (!solved.token) return solverFailureOutcome(solved.failure);
+    const token = solved.token;
     let retry;
     try {
       retry = await checkinJson(account, `/api/user/checkin?turnstile=${encodeURIComponent(token)}`, {
@@ -418,8 +471,8 @@ async function checkin(account, solver, today, opts = {}) {
     if (retry.status >= 200 && retry.status < 300 && /已签|already|重复/i.test(retryMessage)) {
       return outcomeOf("already", "already", "今日已签到");
     }
-    if (isTurnstileRequired(retryMessage)) {
-      return outcomeOf("captcha", "verify", "Turnstile 求解后仍未通过，请到站点手动完成验证");
+    if (isTurnstileRequired(retryMessage) || retry.status === 403) {
+      return outcomeOf('captcha', 'site-rejected', '站点拒绝了求解结果，请到站点手动完成验证');
     }
     return classifyFailure(retry.status, retryMessage, retry.data, retry.text);
   }
@@ -429,6 +482,12 @@ async function checkin(account, solver, today, opts = {}) {
 
 // 拿到确定结果才算跑完：这些结局当天不再重试。
 const DEFINITIVE = new Set(["success", "already", "inactive"]);
+
+function verifyPendingInBackoff(checkin, attempts, today, now = Date.now()) {
+  if (attempts?.date !== today || checkin?.code !== 'verify-pending') return false;
+  const at = Date.parse(checkin.at ?? '');
+  return !Number.isFinite(at) || now - at < VERIFY_PENDING_BACKOFF_MS;
+}
 
 // ---------------------------------------------------------------------------
 // Token 同步：只读已有 token + reveal key，与手动 provider 的 key 比对。
@@ -895,6 +954,15 @@ async function manualCheckin(paths, providerId, native, scheduled) {
     let state = (await readJson(paths.state, null)) ?? { accounts: {} };
     state.accounts ??= {};
     const lockedPrevious = state.accounts[ledgerKey] ?? {};
+    if (verifyPendingInBackoff(lockedPrevious.checkin, lockedPrevious.checkinAttempts, today)) {
+      let checkin = lockedPrevious.checkin;
+      if (!Number.isFinite(Date.parse(checkin.at ?? ''))) {
+        checkin = { ...checkin, at: new Date().toISOString() };
+        state.accounts[ledgerKey] = { ...lockedPrevious, checkin };
+        await writeJsonAtomic(paths.state, state);
+      }
+      return { ...checkin, providerId, name: account.name, skipped: true };
+    }
     if (lockedPrevious.checkinAttempts?.date === today && DEFINITIVE.has(lockedPrevious.checkin?.outcome)) {
       return { ...outcomeOf(lockedPrevious.checkin.outcome, lockedPrevious.checkin.code ?? lockedPrevious.checkin.outcome,
         "今天已经签过，不重复领取", lockedPrevious.checkin.rewardQuota ?? null), providerId, name: account.name, skipped: true };
@@ -1020,7 +1088,11 @@ async function saveRefresh(paths, account, today, r) {
   state.accounts ??= {};
   const entry = { ...(state.accounts[providerId] ?? { name: account.name, providerId }) };
   const prevDone = entry.checkinAttempts?.date === today && DEFINITIVE.has(entry.checkin?.outcome);
-  if (prevDone) {
+  const preservePending = entry.checkinAttempts?.date === today && entry.checkin?.code === 'verify-pending' &&
+    !DEFINITIVE.has(r.outcome);
+  if (preservePending) {
+    entry.checkin = { ...entry.checkin, refreshedAt: new Date().toISOString() };
+  } else if (prevDone) {
     entry.checkin = { ...entry.checkin, at: entry.checkin.at ?? new Date().toISOString(), refreshed: true };
     if (typeof entry.checkin.rewardQuota !== "number" && typeof r.rewardQuota === "number") {
       entry.checkin.rewardQuota = r.rewardQuota;
@@ -1032,7 +1104,7 @@ async function saveRefresh(paths, account, today, r) {
   }
   state.accounts[providerId] = entry;
   await writeJsonAtomic(paths.state, state);
-  return { providerId, name: account.name, kept: prevDone ? entry.checkin.outcome : null, ...r };
+  return { providerId, name: account.name, kept: prevDone || preservePending ? entry.checkin.outcome : null, ...r };
 }
 
 let running = false;
@@ -1073,10 +1145,15 @@ async function runOnceLocked(paths, reason) {
       const previous = state.accounts[account.providerId] ?? {};
       if (previous.checkinAttempts) entry.checkinAttempts = previous.checkinAttempts;
       if (previous.checkin) entry.checkin = previous.checkin;
+      const pendingBackoff = verifyPendingInBackoff(previous.checkin, previous.checkinAttempts, today);
+      if (pendingBackoff && !Number.isFinite(Date.parse(previous.checkin?.at ?? ''))) {
+        entry.checkin = { ...previous.checkin, at: new Date().toISOString() };
+      }
       const doneToday = (DEFINITIVE.has(previous.checkin?.outcome) && previous.checkinAttempts?.date === today)
         || existsSync(claimPath(paths, account.providerId, today));
 
-      if (!manualOnly(account) && !deferred && !doneToday && attemptsToday(state, account.providerId, today) < MAX_CHECKIN_ATTEMPTS) {
+      if (!manualOnly(account) && !deferred && !doneToday && !pendingBackoff &&
+          attemptsToday(state, account.providerId, today) < MAX_CHECKIN_ATTEMPTS) {
         const reservation = await acquireLease(paths, reservationName(account, today));
         if (!reservation) {
           completed = false;
@@ -1555,6 +1632,7 @@ export const __test = {
   releaseTempQuotaProviderLocked,
   parseProviderState,
   tick,
+  runOnceLocked,
   acquireLease,
   addSiteIds,
   readySites,

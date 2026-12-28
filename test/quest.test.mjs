@@ -154,14 +154,69 @@ test('quest check-in treats a redirect to another origin as unconfirmed, not suc
     throw new Error('unexpected ' + method + ' ' + url);
   }, async () => {
     const result = await api.checkin(quest, solver, '2026-12-25');
-    assert.equal(result.outcome, 'error');
-    assert.equal(result.code, 'shape');
+    assert.equal(result.outcome, 'pending');
+    assert.equal(result.code, 'verify-pending');
     assert.ok(!calls.some(c => c.includes('evil.example')));
   });
 });
 
-test('quest check-in does not claim success from a redirect page without the signed marker', async () => {
+test('quest 307/308 responses never resend a possibly accepted form POST', async () => {
+  const posts = [];
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/' && method === 'GET') return html(pendingPage);
+    if (u.host === 'birdman.us.ci' && u.pathname.startsWith('/quest/checkin') && method === 'POST') {
+      posts.push(u.pathname);
+      return u.pathname === '/quest/checkin'
+        ? new Response('', { status: 307, headers: { Location: '/quest/checkin-again' } })
+        : new Response('', { status: 303, headers: { Location: '/quest/' } });
+    }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.quest' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return Response.json({ detail: 'Not Found' }, { status: 404 });
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(quest, solver, '2026-12-25');
+    assert.equal(result.outcome, 'pending');
+    assert.equal(result.code, 'verify-pending');
+    assert.deepEqual(posts, ['/quest/checkin']);
+  });
+});
+
+test('quest POST 401 is not relogged and retried in the same check-in call', async () => {
+  const account = { ...quest, checkinUsername: 'fixture-user', checkinPassword: 'fixture-password' };
+  let posts = 0, logins = 0;
+  await withFetch(async (url, opts = {}) => {
+    const u = new URL(url);
+    const method = opts.method ?? 'GET';
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/' && method === 'GET') return html(pendingPage);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/checkin' && method === 'POST') {
+      posts += 1;
+      return new Response('', { status: 401 });
+    }
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/status') return json({ success: true, data: { turnstile_site_key: '0x4AAAAAAlogin' } });
+    if (u.host === 'birdman.us.ci' && u.pathname === '/api/user/login') { logins += 1; return json({ success: false }); }
+    if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.login' });
+    if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return Response.json({ detail: 'Not Found' }, { status: 404 });
+    throw new Error('unexpected ' + method + ' ' + url);
+  }, async () => {
+    const result = await api.checkin(account, solver, '2026-12-25');
+    assert.equal(result.outcome, 'pending');
+    assert.equal(result.code, 'verify-pending');
+    assert.equal(posts, 1);
+    assert.equal(logins, 0);
+  });
+});
+
+test('scheduled quest check-in records an unclear post and only verifies status on retry', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'newapi-quest-pending-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const paths = api.pathsOf(dir);
+  const account = { ...quest, checkinTime: '00:00' };
+  const config = { schedule: { time: '00:00', timeZone: 'Asia/Shanghai' }, solver, accounts: [account] };
+  await api.writeJsonAtomic(paths.accounts, config);
   let lobbyReads = 0;
+  let posts = 0;
   const calls = [];
   await withFetch(async (url, opts = {}) => {
     const u = new URL(url);
@@ -169,19 +224,40 @@ test('quest check-in does not claim success from a redirect page without the sig
     calls.push(`${method} ${u.host}${u.pathname}`);
     if (u.host === 'birdman.us.ci' && u.pathname === '/quest/' && method === 'GET') {
       lobbyReads += 1;
-      return html(lobbyReads === 1 ? pendingPage : '<html><body>今天还没起飞？</body></html>');
+      if (lobbyReads === 1) return html(pendingPage);
+      if (lobbyReads === 2) return html('<html><body>今天还没起飞？</body></html>');
+      return html(signedPage);
     }
     if (u.host === 'birdman.us.ci' && u.pathname === '/quest/checkin' && method === 'POST') {
+      posts += 1;
       return new Response('', { status: 303, headers: { Location: '/quest/' } });
     }
     if (u.host === 'cf-solver:3000' && u.pathname === '/solve') return Response.json({ token: '1.quest' });
     if (u.host === 'cf-solver:3000' && u.pathname === '/createTask') return Response.json({ detail: 'Not Found' }, { status: 404 });
     throw new Error('unexpected ' + method + ' ' + url);
   }, async () => {
-    const result = await api.checkin(quest, solver, '2026-12-25');
-    assert.equal(result.outcome, 'error');
-    assert.equal(result.code, 'shape');
-    assert.equal(lobbyReads, 2);
+    const scheduled = { site: account, schedule: config.schedule };
+    const first = await api.manualCheckin(paths, 'birdman', null, scheduled);
+    assert.equal(first.outcome, 'pending');
+    assert.equal(first.code, 'verify-pending');
+    const state = await api.readJson(paths.state, null);
+    assert.equal(state.accounts.birdman.checkinAttempts.n, 1);
+    assert.equal(state.accounts.birdman.checkin.code, 'verify-pending');
+    const immediate = await api.manualCheckin(paths, 'birdman', null, scheduled);
+    assert.equal(immediate.outcome, 'pending');
+    assert.equal(immediate.code, 'verify-pending');
+    assert.equal(posts, 1);
+    assert.equal((await api.readJson(paths.state)).accounts.birdman.checkinAttempts.n, 1);
+    const realNow = Date.now;
+    let retry;
+    try {
+      Date.now = () => realNow() + 16 * 60_000;
+      retry = await api.manualCheckin(paths, 'birdman', null, scheduled);
+    } finally { Date.now = realNow; }
+    assert.equal(retry.outcome, 'already');
+    assert.equal(posts, 1);
+    assert.equal((await api.readJson(paths.state)).accounts.birdman.checkinAttempts.n, 2);
+    assert.deepEqual(calls.filter(call => call.includes('/quest/')).map(call => call.split(' ')[0]), ['GET', 'POST', 'GET', 'GET']);
   });
 });
 
@@ -281,6 +357,31 @@ test('quest override sends the cookie only to the check-in site and never to the
       if (call.host === 'cf-solver:3000') assert.equal(call.cookie, null);
       else assert.ok(String(call.cookie).includes('quest_session=abc'));
     }
+  });
+});
+
+test('read-only refresh cannot erase an unresolved quest submission', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'newapi-quest-refresh-pending-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const paths = api.pathsOf(dir);
+  const account = { ...quest, name: 'Birdman' };
+  const today = api.accountDay(account, {});
+  await api.writeJsonAtomic(paths.accounts, { accounts: [account] });
+  await api.writeJsonAtomic(paths.state, { accounts: { birdman: {
+    checkinAttempts: { date: today, n: 1 },
+    checkin: { outcome: 'pending', code: 'verify-pending', message: 'submitted; confirmation pending', at: new Date().toISOString() },
+  } } });
+  await withFetch(async url => {
+    const u = new URL(url);
+    if (u.host === 'birdman.us.ci' && u.pathname === '/quest/') return html(loginPage);
+    throw new Error('unexpected ' + url);
+  }, async () => {
+    const refreshed = await api.refreshOne(paths, 'birdman');
+    assert.equal(refreshed.outcome, 'error');
+    assert.equal(refreshed.kept, 'pending');
+    const state = await api.readJson(paths.state, null);
+    assert.equal(state.accounts.birdman.checkin.code, 'verify-pending');
+    assert.equal(state.accounts.birdman.checkinAttempts.n, 1);
   });
 });
 
