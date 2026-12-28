@@ -36,6 +36,28 @@ test('manager status works with a configured account', async t => {
   assert.equal(parsed.sites[0].date.length, 10);
 });
 
+test('manager status counts an unconfirmed quest submission as waiting', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'newapi-manager-pending-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = join(dir, 'newapi-checkin');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(base, { recursive: true }));
+  const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  await writeFile(join(base, 'accounts.json'), JSON.stringify({ schedule: { timeZone: 'Asia/Shanghai' }, accounts: [
+    { providerId: 'birdman', name: 'Birdman', siteUrl: 'https://birdman.example', userId: '1', accessToken: 'fixture-at', checkinFormat: 'quest', checkinCookie: 'quest=fixture' },
+  ] }));
+  await writeFile(join(base, 'state.json'), JSON.stringify({ accounts: {
+    birdman: { checkinAttempts: { date, n: 1 }, checkin: { outcome: 'pending', code: 'verify-pending',
+      message: 'submission unclear; read-only verification pending', at: new Date().toISOString() } },
+  } }));
+  const result = await runManager(dir);
+  assert.equal(result.code, 0, result.stderr);
+  const parsed = JSON.parse(result.stdout);
+  assert.equal(parsed.summary.waiting, 1);
+  assert.equal(parsed.summary.failed, 0);
+  assert.equal(parsed.sites[0].code, 'verify-pending');
+});
+
 test('manager status and targets include config-only direct sites', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'newapi-manager-direct-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

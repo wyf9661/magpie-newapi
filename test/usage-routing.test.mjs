@@ -86,6 +86,18 @@ test('separate balances, usage, rewards, grants and bonus; reads do not submit o
   assert.deepEqual(await readdir(paths.base), ['accounts.json']);
 });
 
+test('native usage maps verify-pending check-in to waiting', async t => {
+  const a = site('a');
+  const { hooks, paths } = await setup(t, [a]);
+  await io.writeJsonAtomic(paths.state, { accounts: { a: {
+    checkinAttempts: { date: io.accountDay(a, {}), n: 1 },
+    checkin: { outcome: 'pending', code: 'verify-pending', message: 'confirmation pending', at: new Date().toISOString() },
+  } } });
+  const auth = signed(a);
+  const result = await hooks[0].auth.checkin(async () => auth);
+  assert.equal(result.outcome, 'waiting');
+});
+
 test('manual-only and disabled stay closed through native hook, legacy manual and scheduled paths', async t => {
   const a = { ...site('anyrouter'), checkinEnabled: false, checkinTime: '00:00', routeEnabled: true, tempQuota: true };
   const b = { ...site('b'), checkinEnabled: false, checkinTime: '00:00' };
@@ -346,6 +358,30 @@ for (const source of ['native', 'manual', 'scheduled']) {
     assert.equal(await io.readJson(paths.history, null), null);
   });
 }
+
+test('run-now does not re-POST a quest result while verification backoff is active', async t => {
+  const account = { ...site('birdman'), checkinFormat: 'quest', checkinCookie: 'quest=fixture' };
+  const { paths, calls, mocks, save, cfg } = await setup(t, [account]);
+  cfg.solver = { enabled: true, baseUrl: 'http://cf-solver:3000', timeoutSeconds: 30 };
+  await save();
+  const today = io.accountDay(account, cfg);
+  await io.writeJsonAtomic(paths.state, { accounts: { birdman: {
+    checkinAttempts: { date: today, n: 1 },
+    checkin: { outcome: 'pending', code: 'verify-pending', message: 'read the site before retrying', at: new Date().toISOString() },
+  } } });
+  await io.writeJsonAtomic(paths.runNow, 'manual');
+  mocks['/quest/'] = () => new Response('<form id="checkin"><input type="hidden" name="csrf"><div data-sitekey="sitekey"></div></form>');
+  mocks['/quest/checkin'] = ({ method }) => {
+    if (method === 'POST') return new Response('', { status: 303, headers: { Location: '/quest/' } });
+    return new Response('<p>not signed</p>');
+  };
+  mocks['/solve'] = () => Response.json({ token: 'fixture' });
+  await io.runOnceLocked(paths, 'manual');
+  assert.equal(calls.filter(call => call.path === '/quest/checkin' && call.method === 'POST').length, 0);
+  const state = await io.readJson(paths.state, null);
+  assert.equal(state.accounts.birdman.checkin.code, 'verify-pending');
+  assert.equal(state.accounts.birdman.checkinAttempts.n, 1);
+});
 
 test('global rounds skip reserved identities but keep the rest of the round and the pending trigger', async t => {
   const a = { ...site('a'), noticeEnabled: false, nativeProvider: true };

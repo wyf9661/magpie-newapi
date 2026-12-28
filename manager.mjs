@@ -88,7 +88,7 @@ async function status() {
     summary: {
       sites: sites.filter((s) => s.enabled).length,
       done: sites.filter((s) => s.enabled && ["success", "already", "inactive"].includes(s.today)).length,
-      waiting: sites.filter((s) => s.enabled && s.today === "waiting").length,
+      waiting: sites.filter((s) => s.enabled && (s.today === "waiting" || s.code === "verify-pending")).length,
       failed: sites.filter((s) => s.enabled && (s.today === "error" || s.today === "captcha")).length,
       reward: Math.round(sites.filter((s) => s.enabled).reduce((n, s) => n + (s.reward ?? 0), 0) * 100) / 100,
     },
