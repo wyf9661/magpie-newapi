@@ -164,6 +164,19 @@ test('password and AT login methods use the same site identity; only selected ex
   assert.equal(restored.key, b.metadata.modelKey);
 });
 
+test('re-login keeps the site check-in address stored in accounts.json', async t => {
+  const { login, paths, store } = await setup(t);
+  const cfg = await io.readJson(paths.accounts);
+  cfg.accounts[0].checkinSite = 'https://checkin.example';
+  await io.writeJsonAtomic(paths.accounts, cfg);
+  const result = await login(at);
+  assert.equal(result.type, 'success');
+  const saved = await io.readJson(paths.accounts);
+  assert.equal(saved.accounts[0].checkinSite, 'https://checkin.example');
+  const resolved = await store.resolve(JSON.parse(JSON.stringify(result)));
+  assert.equal(resolved.site.checkinSite, 'https://checkin.example');
+});
+
 test('re-login preserves stored identity fields when the balance endpoint omits them', async t => {
   const { login, paths, site } = await setup(t);
   const previous = signInRecord({ ...site, username: 'stored-user', email: 'stored@example.test', group: 'Stored Plan' }, { key: inference, tokenId: '5' });
