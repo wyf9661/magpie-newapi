@@ -121,10 +121,36 @@ export function createRouting(store, temporary, providerId) {
     if (!previous && superseded) return null;
     latestReads.set(context.uid, Math.max(latestRead, order));
     if (previous && (!force || superseded) && Date.now() < previous.until) return previous.models;
-    if (previous?.request) return previous.request.wait(signal);
+    if (previous?.request) {
+      try {
+        return await previous.request.wait(signal);
+      } catch (error) {
+        const latestCache = cache.get(context.uid);
+        if (previous.models && recoverableCatalogError(error) && !previous.cancelled &&
+            epoch === generation && !signal?.aborted && fingerprint(context) === binding &&
+            (!latestCache || latestCache === previous) && previous.staleUntil > Date.now()) {
+          const restored = {
+            binding,
+            models: previous.models,
+            until: previous.staleUntil,
+            staleUntil: previous.staleUntil,
+            cancelled: false,
+          };
+          cache.set(context.uid, restored);
+          return restored.models;
+        }
+        throw error;
+      }
+    }
     const old = cache.get(context.uid);
     if (old?.request && old !== previous) cancelEntry(old);
-    const entry = { binding, until: 0, staleUntil: 0, cancelled: false };
+    const entry = {
+      binding,
+      models: previous?.models,
+      until: previous?.until ?? 0,
+      staleUntil: previous?.staleUntil ?? 0,
+      cancelled: false,
+    };
     const pending = flight(9000, async shared => {
       const rows = await fetchModelDocument(context, shared);
       shared.throwIfAborted();
@@ -161,9 +187,15 @@ export function createRouting(store, temporary, providerId) {
       if (previous && recoverableCatalogError(error) && !entry.cancelled &&
           epoch === generation && !signal?.aborted && fingerprint(context) === binding &&
           (!latestCache || latestCache === entry) && previous.staleUntil > Date.now()) {
-        previous.until = previous.staleUntil;
-        cache.set(context.uid, previous);
-        return previous.models;
+        const restored = {
+          binding,
+          models: previous.models,
+          until: previous.staleUntil,
+          staleUntil: previous.staleUntil,
+          cancelled: false,
+        };
+        cache.set(context.uid, restored);
+        return restored.models;
       }
       throw error;
     }

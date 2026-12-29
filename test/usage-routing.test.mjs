@@ -201,6 +201,15 @@ test('independent site catalogs reject another provider’s models; cache, heade
   }
 });
 
+test('repeated failed refreshes retain the last verified catalog until the fixed stale cutoff', async t => {
+  const auth = signed(site('a'));
+  const { list, mocks } = await setup(t);
+  assert.deepEqual(Object.keys(await list(auth)), ['common', 'only-a']);
+  mocks['/v1/models'] = () => new Response('temporary upstream failure', { status: 503 });
+  assert.deepEqual(Object.keys(await list(auth, true)), ['common', 'only-a']);
+  assert.deepEqual(Object.keys(await list(auth, true)), ['common', 'only-a']);
+});
+
 test('failed model refresh retains the last verified catalog briefly and recovers on a later refresh', async t => {
   const auth = signed(site('a'));
   const { list, mocks, calls } = await setup(t);
