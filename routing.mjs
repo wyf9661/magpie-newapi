@@ -126,6 +126,10 @@ export function createRouting(store, temporary, providerId) {
         return await previous.request.wait(signal);
       } catch (error) {
         const latestCache = cache.get(context.uid);
+        const alreadyRestored = latestCache?.recoveredFrom === previous ? latestCache : null;
+        if (alreadyRestored && epoch === generation && !signal?.aborted && fingerprint(context) === binding) {
+          return alreadyRestored.models;
+        }
         if (previous.models && recoverableCatalogError(error) && !previous.cancelled &&
             epoch === generation && !signal?.aborted && fingerprint(context) === binding &&
             (!latestCache || latestCache === previous) && previous.staleUntil > Date.now()) {
@@ -135,6 +139,7 @@ export function createRouting(store, temporary, providerId) {
             until: previous.staleUntil,
             staleUntil: previous.staleUntil,
             cancelled: false,
+            recoveredFrom: previous,
           };
           cache.set(context.uid, restored);
           return restored.models;
