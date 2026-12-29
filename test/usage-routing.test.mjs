@@ -189,16 +189,45 @@ test('independent site catalogs reject another provider’s models; cache, heade
   await assert.rejects(dispatch(left, 'only-b')); await assert.rejects(dispatch(right, 'only-a'));
   await assert.rejects(dispatch(left, 'common', right.baseURL));
   mocks['/v1/models'] = () => { throw new Error('offline'); };
-  assert.deepEqual(await list(a, true), {});
-  await assert.rejects(dispatch(left, 'common'));
+  assert.deepEqual(Object.keys(await list(a, true)), ['common', 'only-a']);
+  await dispatch(left, 'common');
   a = b;
-  await assert.rejects(dispatch(left, 'common'));
-  assert.equal(calls.filter(c => c.method === 'POST').length, 3);
+  await dispatch(left, 'common');
+  assert.equal(calls.filter(c => c.method === 'POST').length, 5);
   for (const c of calls) {
     assert.equal(c.headers.get('authorization'), 'Bearer sk-local-model-' + c.id);
     assert.equal(c.init.redirect, 'error');
     for (const h of ['cookie', 'new-api-user', 'x-api-key']) assert.ok(!c.headers.has(h));
   }
+});
+
+test('failed model refresh retains the last verified catalog briefly and recovers on a later refresh', async t => {
+  const auth = signed(site('a'));
+  const { list, mocks, calls } = await setup(t);
+  const initial = await list(auth);
+  assert.deepEqual(Object.keys(initial), ['common', 'only-a']);
+  mocks['/v1/models'] = () => new Response('temporary upstream failure', { status: 503 });
+  const stale = await list(auth, true);
+  assert.deepEqual(Object.keys(stale), ['common', 'only-a']);
+  assert.equal(calls.filter(c => c.path === '/v1/models').length, 2);
+  mocks['/v1/models'] = () => ok([{ id: 'common' }, { id: 'recovered' }]);
+  assert.deepEqual(Object.keys(await list(auth, true)), ['common', 'recovered']);
+});
+
+test('inference forwards 400 and temporary 502/503 responses unchanged without retry', async t => {
+  const auth = signed(site('a'));
+  const { list, loader, mocks, calls } = await setup(t);
+  await list(auth);
+  const route = await loader(auth);
+  for (const status of [400, 502, 503]) {
+    const body = `upstream fixture ${status}`;
+    mocks['/v1/chat/completions'] = () => new Response(body, { status, headers: { 'x-fixture-status': String(status) } });
+    const response = await dispatch(route, 'common');
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('x-fixture-status'), String(status));
+    assert.equal(await response.text(), body);
+  }
+  assert.equal(calls.filter(c => c.path === '/v1/chat/completions').length, 3);
 });
 
 test('legacy reference: unique key in memory, no key copied from provider or exposed on ambiguous refresh', async t => {

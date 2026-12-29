@@ -6,6 +6,7 @@ import { flight } from './flight.mjs';
 const SDK = '@ai-sdk/openai-compatible';
 const ENDPOINTS = new Set(['/chat/completions', '/responses', '/responses/compact', '/embeddings', '/messages', '/messages/count_tokens']);
 const TTL = 5 * 60_000;
+const STALE_TTL = 30_000;
 const unavailable = () => new Error('该账号未提供此模型或当前不可路由，请刷新模型目录。');
 const baseOf = context => `${siteBase(context.site)}/v1`;
 
@@ -107,7 +108,20 @@ export function createRouting(store, temporary, providerId) {
     });
     entry.request = pending;
     cache.set(context.uid, entry);
-    return pending.wait(signal);
+    try {
+      return await pending.wait(signal);
+    } catch (error) {
+      // A failed refresh must not turn a previously verified directory into an
+      // empty provider. Keep it briefly for recovery, but never across a new
+      // binding, invalidation, or caller cancellation.
+      if (previous && epoch === generation && !signal?.aborted && fingerprint(context) === binding &&
+          cache.get(context.uid) !== entry) {
+        previous.until = Date.now() + STALE_TTL;
+        cache.set(context.uid, previous);
+        return previous.models;
+      }
+      throw error;
+    }
   }
 
   async function models(_provider, { auth, signal, refresh } = {}) {
