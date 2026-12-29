@@ -214,6 +214,37 @@ test('failed model refresh retains the last verified catalog briefly and recover
   assert.deepEqual(Object.keys(await list(auth, true)), ['common', 'recovered']);
 });
 
+test('explicit catalog auth refusal does not revive a stale model directory', async t => {
+  const auth = signed(site('a'));
+  const { list, mocks } = await setup(t);
+  assert.deepEqual(Object.keys(await list(auth)), ['common', 'only-a']);
+  mocks['/v1/models'] = () => new Response('forbidden', { status: 403 });
+  assert.deepEqual(Object.keys(await list(auth, true)), []);
+});
+
+test('stale catalog recovery has an absolute cutoff and cannot roll forever', async t => {
+  const auth = signed(site('a'));
+  const { list, mocks } = await setup(t);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  t.after(() => { Date.now = realNow; });
+  assert.deepEqual(Object.keys(await list(auth)), ['common', 'only-a']);
+  mocks['/v1/models'] = () => { throw new Error('temporary offline'); };
+  now += 5 * 60_000 + 29_000;
+  assert.deepEqual(Object.keys(await list(auth, true)), ['common', 'only-a']);
+  now += 2_000;
+  assert.deepEqual(Object.keys(await list(auth, true)), []);
+});
+
+test('nonempty but invalid model rows keep the last verified catalog', async t => {
+  const auth = signed(site('a'));
+  const { list, mocks } = await setup(t);
+  assert.deepEqual(Object.keys(await list(auth)), ['common', 'only-a']);
+  mocks['/v1/models'] = () => ok([{}, { id: '' }, { name: 'missing-id' }]);
+  assert.deepEqual(Object.keys(await list(auth, true)), ['common', 'only-a']);
+});
+
 test('inference forwards 400 and temporary 502/503 responses unchanged without retry', async t => {
   const auth = signed(site('a'));
   const { list, loader, mocks, calls } = await setup(t);

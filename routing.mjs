@@ -7,7 +7,13 @@ const SDK = '@ai-sdk/openai-compatible';
 const ENDPOINTS = new Set(['/chat/completions', '/responses', '/responses/compact', '/embeddings', '/messages', '/messages/count_tokens']);
 const TTL = 5 * 60_000;
 const STALE_TTL = 30_000;
-const unavailable = () => new Error('该账号未提供此模型或当前不可路由，请刷新模型目录。');
+const unavailable = (recoverable = true) => {
+  const error = new Error('该账号未提供此模型或当前不可路由，请刷新模型目录。');
+  error.catalogRecoverable = recoverable;
+  return error;
+};
+const recoverableCatalogError = error => Boolean(error?.catalogRecoverable)
+  || error?.name === 'AbortError';
 const baseOf = context => `${siteBase(context.site)}/v1`;
 
 function fingerprint(context) {
@@ -20,13 +26,32 @@ function fingerprint(context) {
 }
 
 export async function fetchModelDocument(context, signal) {
-  const response = await fetch(`${baseOf(context)}/models`, {
-    method: 'GET', ...(context.site.proxy ? { proxy: context.site.proxy } : {}),
-    headers: { Accept: 'application/json', Authorization: `Bearer ${context.key}` },
-    signal, redirect: 'error',
-  });
-  const { data: doc } = await readDocument(response, signal, true);
-  if (doc?.success === false || doc?.error) throw unavailable();
+  let response;
+  try {
+    response = await fetch(`${baseOf(context)}/models`, {
+      method: 'GET', ...(context.site.proxy ? { proxy: context.site.proxy } : {}),
+      headers: { Accept: 'application/json', Authorization: `Bearer ${context.key}` },
+      signal, redirect: 'error',
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    error.catalogRecoverable = true;
+    throw error;
+  }
+  if (!response.ok) {
+    response.body?.cancel().catch(() => {});
+    const temporary = response.status >= 500 || response.status === 408 || response.status === 425 || response.status === 429;
+    throw unavailable(temporary);
+  }
+  let doc;
+  try {
+    ({ data: doc } = await readDocument(response, signal, true));
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    error.catalogRecoverable = true;
+    throw error;
+  }
+  if (doc?.success === false || doc?.error) throw unavailable(false);
   return doc?.data ?? doc?.models ?? doc;
 }
 
@@ -42,6 +67,7 @@ export function catalog(rows, context, providerId) {
     // enters the model record, and the loader supplies this site's endpoint.
     models.set(id, { id, name: id, providerID: providerId, api: { id, npm: SDK }, status: 'active' });
   }
+  if (rows.length > 0 && models.size === 0) throw unavailable(true);
   return models;
 }
 
@@ -52,9 +78,15 @@ export function createRouting(store, temporary, providerId) {
   let generation = 0;
   let sequence = 0;
   const latestReads = new Map();
+  function cancelEntry(entry) {
+    if (!entry) return;
+    entry.cancelled = true;
+    entry.request?.cancel();
+  }
+
   function invalidate() {
     generation++;
-    for (const entry of cache.values()) entry.request?.cancel();
+    for (const entry of cache.values()) cancelEntry(entry);
     cache.clear();
     latestReads.clear();
     store.invalidate?.();
@@ -90,18 +122,28 @@ export function createRouting(store, temporary, providerId) {
     latestReads.set(context.uid, Math.max(latestRead, order));
     if (previous && (!force || superseded) && Date.now() < previous.until) return previous.models;
     if (previous?.request) return previous.request.wait(signal);
-    cache.get(context.uid)?.request?.cancel();
-    const entry = { binding, until: 0 };
+    const old = cache.get(context.uid);
+    if (old?.request && old !== previous) cancelEntry(old);
+    const entry = { binding, until: 0, staleUntil: 0, cancelled: false };
     const pending = flight(9000, async shared => {
       const rows = await fetchModelDocument(context, shared);
       shared.throwIfAborted();
-      const latest = await store.resolve(auth, { signal: shared });
-      if (!latest.routable || fingerprint(latest) !== binding || cache.get(context.uid) !== entry) throw unavailable();
+      let latest;
+      try {
+        latest = await store.resolve(auth, { signal: shared });
+      } catch (error) {
+        error.catalogRecoverable = false;
+        throw error;
+      }
+      if (!latest.routable || fingerprint(latest) !== binding || cache.get(context.uid) !== entry) throw unavailable(false);
       return catalog(rows, latest, providerId);
     }, models => {
       if (cache.get(context.uid) !== entry) return;
+      const now = Date.now();
       entry.models = models;
-      entry.until = Date.now() + TTL;
+      entry.until = now + TTL;
+      entry.staleUntil = now + TTL + STALE_TTL;
+      entry.cancelled = false;
       delete entry.request;
     }, () => {
       if (cache.get(context.uid) === entry) cache.delete(context.uid);
@@ -112,11 +154,14 @@ export function createRouting(store, temporary, providerId) {
       return await pending.wait(signal);
     } catch (error) {
       // A failed refresh must not turn a previously verified directory into an
-      // empty provider. Keep it briefly for recovery, but never across a new
-      // binding, invalidation, or caller cancellation.
-      if (previous && epoch === generation && !signal?.aborted && fingerprint(context) === binding &&
-          cache.get(context.uid) !== entry) {
-        previous.until = Date.now() + STALE_TTL;
+      // empty provider. Only temporary transport/catalog failures may use the
+      // old directory; binding changes, auth failures, explicit cancellation,
+      // and an entry replaced by a newer request fail closed.
+      const latestCache = cache.get(context.uid);
+      if (previous && recoverableCatalogError(error) && !entry.cancelled &&
+          epoch === generation && !signal?.aborted && fingerprint(context) === binding &&
+          (!latestCache || latestCache === entry) && previous.staleUntil > Date.now()) {
+        previous.until = previous.staleUntil;
         cache.set(context.uid, previous);
         return previous.models;
       }
