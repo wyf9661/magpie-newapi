@@ -12,8 +12,8 @@ const unavailable = (recoverable = true) => {
   error.catalogRecoverable = recoverable;
   return error;
 };
-const recoverableCatalogError = error => Boolean(error?.catalogRecoverable)
-  || error?.name === 'AbortError';
+const recoverableCatalogError = error => error?.catalogRecoverable === false ? false
+  : Boolean(error?.catalogRecoverable) || error?.name === 'AbortError';
 const baseOf = context => `${siteBase(context.site)}/v1`;
 
 function fingerprint(context) {
@@ -107,6 +107,31 @@ export function createRouting(store, temporary, providerId) {
     return q?.available > 0 && q.available >= threshold && Date.parse(q.expiresAt) > Date.now();
   }
 
+  async function restoreCatalog(context, auth, signal, epoch, binding, stale, request, error) {
+    if (!stale?.models || stale.cancelled || !recoverableCatalogError(error) ||
+        epoch !== generation || signal?.aborted || fingerprint(context) !== binding || stale.staleUntil <= Date.now()) return null;
+    const belongsToRequest = entry => !entry || entry === request || entry?.recoveredFrom === request;
+    if (!belongsToRequest(cache.get(context.uid))) return null;
+    let latest;
+    try { latest = await store.resolve(auth, { signal }); } catch { return null; }
+    if (epoch !== generation || signal?.aborted || !latest?.routable || fingerprint(latest) !== binding) return null;
+    try { if (!await eligible(latest, signal)) return null; } catch { return null; }
+    if (epoch !== generation || signal?.aborted || fingerprint(latest) !== binding || stale.staleUntil <= Date.now()) return null;
+    const latestCache = cache.get(context.uid);
+    if (!belongsToRequest(latestCache)) return null;
+    if (latestCache?.recoveredFrom === request && latestCache.staleUntil > Date.now()) return latestCache.models;
+    const restored = {
+      binding,
+      models: stale.models,
+      until: stale.staleUntil,
+      staleUntil: stale.staleUntil,
+      cancelled: false,
+      recoveredFrom: request,
+    };
+    cache.set(context.uid, restored);
+    return restored.models;
+  }
+
   async function directory(context, auth, signal, epoch, order, force = false) {
     signal?.throwIfAborted();
     if (epoch !== generation || !await eligible(context, signal)) return null;
@@ -120,33 +145,16 @@ export function createRouting(store, temporary, providerId) {
     const superseded = order < latestRead;
     if (!previous && superseded) return null;
     latestReads.set(context.uid, Math.max(latestRead, order));
-    if (previous && (!force || superseded) && Date.now() < previous.until) return previous.models;
     if (previous?.request) {
       try {
         return await previous.request.wait(signal);
       } catch (error) {
-        const latestCache = cache.get(context.uid);
-        const alreadyRestored = latestCache?.recoveredFrom === previous ? latestCache : null;
-        if (alreadyRestored && epoch === generation && !signal?.aborted && fingerprint(context) === binding) {
-          return alreadyRestored.models;
-        }
-        if (previous.models && recoverableCatalogError(error) && !previous.cancelled &&
-            epoch === generation && !signal?.aborted && fingerprint(context) === binding &&
-            (!latestCache || latestCache === previous) && previous.staleUntil > Date.now()) {
-          const restored = {
-            binding,
-            models: previous.models,
-            until: previous.staleUntil,
-            staleUntil: previous.staleUntil,
-            cancelled: false,
-            recoveredFrom: previous,
-          };
-          cache.set(context.uid, restored);
-          return restored.models;
-        }
+        const restored = await restoreCatalog(context, auth, signal, epoch, binding, previous, previous, error);
+        if (restored) return restored;
         throw error;
       }
     }
+    if (previous && (!force || superseded) && Date.now() < previous.until) return previous.models;
     const old = cache.get(context.uid);
     if (old?.request && old !== previous) cancelEntry(old);
     const entry = {
@@ -188,20 +196,10 @@ export function createRouting(store, temporary, providerId) {
       // empty provider. Only temporary transport/catalog failures may use the
       // old directory; binding changes, auth failures, explicit cancellation,
       // and an entry replaced by a newer request fail closed.
-      const latestCache = cache.get(context.uid);
-      if (previous && recoverableCatalogError(error) && !entry.cancelled &&
-          epoch === generation && !signal?.aborted && fingerprint(context) === binding &&
-          (!latestCache || latestCache === entry) && previous.staleUntil > Date.now()) {
-        const restored = {
-          binding,
-          models: previous.models,
-          until: previous.staleUntil,
-          staleUntil: previous.staleUntil,
-          cancelled: false,
-        };
-        cache.set(context.uid, restored);
-        return restored.models;
-      }
+      const restored = previous && !entry.cancelled
+        ? await restoreCatalog(context, auth, signal, epoch, binding, previous, entry, error)
+        : null;
+      if (restored) return restored;
       throw error;
     }
   }

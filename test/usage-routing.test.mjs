@@ -210,6 +210,45 @@ test('repeated failed refreshes retain the last verified catalog until the fixed
   assert.deepEqual(Object.keys(await list(auth, true)), ['common', 'only-a']);
 });
 
+test('all callers sharing a failed refresh recover the same verified catalog', async t => {
+  const auth = signed(site('a'));
+  const { list, mocks, calls } = await setup(t);
+  assert.deepEqual(Object.keys(await list(auth)), ['common', 'only-a']);
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  mocks['/v1/models'] = async () => {
+    started.resolve();
+    await release.promise;
+    return new Response('temporary upstream failure', { status: 503 });
+  };
+  const leader = list(auth, true);
+  await started.promise;
+  const follower = list(auth, true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  release.resolve();
+  const results = await Promise.all([leader, follower]);
+  assert.deepEqual(results.map(result => Object.keys(result)), [['common', 'only-a'], ['common', 'only-a']]);
+  assert.equal(calls.filter(call => call.path === '/v1/models').length, 2);
+});
+
+test('ordinary catalog reads wait for an in-flight forced refresh instead of using stale models', async t => {
+  const auth = signed(site('a'));
+  const { list, mocks, calls } = await setup(t);
+  assert.deepEqual(Object.keys(await list(auth)), ['common', 'only-a']);
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  mocks['/v1/models'] = async () => {
+    started.resolve();
+    await release.promise;
+    return new Response('forbidden', { status: 403 });
+  };
+  const refresh = list(auth, true);
+  await started.promise;
+  const ordinary = list(auth);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  release.resolve();
+  assert.deepEqual(await Promise.all([refresh, ordinary]), [{}, {}]);
+  assert.equal(calls.filter(call => call.path === '/v1/models').length, 2);
+});
+
 test('failed model refresh retains the last verified catalog briefly and recovers on a later refresh', async t => {
   const auth = signed(site('a'));
   const { list, mocks, calls } = await setup(t);
@@ -361,6 +400,23 @@ for (const change of ['logout', 'replace', 'proxy']) {
     };
     assert.deepEqual(await list(auth), {});
     if (change !== 'proxy') assert.deepEqual(await list(auth), {});
+  });
+
+  test(`do not revive stale directory after ${change} during a failed refresh`, async t => {
+    const a = site('a'), auth = signed(a);
+    const { mocks, list, save, paths } = await setup(t, [a], { a: auth });
+    assert.deepEqual(Object.keys(await list(auth)), ['common', 'only-a']);
+    mocks['/v1/models'] = async () => {
+      if (change === 'proxy') {
+        a.proxy = 'http://proxy.example:8080';
+        await save();
+      } else {
+        await io.writeJsonAtomic(paths.auth, change === 'logout' ? {} : { a: { ...auth, access: 'other-fixture' } });
+      }
+      return new Response('temporary upstream failure', { status: 503 });
+    };
+    assert.deepEqual(await list(auth, true), {});
+    assert.deepEqual(await list(auth), {});
   });
 }
 
