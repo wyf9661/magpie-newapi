@@ -2,7 +2,7 @@
 // ledger and claims stay in newapi-checkin/; upgrades never replace providers.
 // Never log upstream response bodies, credentials or raw network exceptions.
 
-import { mkdir, readFile, writeFile, rename, unlink, stat } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rename, unlink } from "node:fs/promises";
 import { acquireLease, releaseLease } from "./lease.mjs";
 import { readDocument } from './read-document.mjs';
 import { existsSync } from "node:fs";
@@ -66,10 +66,6 @@ async function writeJsonAtomic(path, value, mode = 0o600) {
   const tmp = `${path}.${randomUUID()}.tmp`;
   await writeFile(tmp, JSON.stringify(value, null, 2), { mode });
   await rename(tmp, path);
-}
-
-async function statOf(path) {
-  try { return await stat(path); } catch { return null; }
 }
 
 // ---------------------------------------------------------------------------
@@ -795,10 +791,6 @@ async function releaseTempQuotaProvider(paths, providerId) {
   return withSchedulerLease(paths, () => releaseTempQuotaProviderLocked(paths, providerId));
 }
 
-async function pollTempQuota(paths) {
-  return withSchedulerLease(paths, () => pollTempQuotaLocked(paths));
-}
-
 async function pollTempQuotaLocked(paths) {
   if (tempQuotaRunning || running) return;
   const cfg = await readJson(paths.accounts, null);
@@ -1109,8 +1101,18 @@ async function saveRefresh(paths, account, today, r) {
 
 let running = false;
 
-async function runOnce(paths, reason) {
-  return withSchedulerLease(paths, () => runOnceLocked(paths, reason));
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const lanes = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: lanes }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  }));
+  return results;
 }
 
 async function runOnceLocked(paths, reason) {
@@ -1129,53 +1131,61 @@ async function runOnceLocked(paths, reason) {
     state.date = today;
     let completed = true;
 
-    for (const account of cfg.accounts) {
-      if (account.enabled === false) continue;
-      const today = accountDay(account, cfg);
-      const entry = { ...(state.accounts[account.providerId] ?? {}), name: account.name, providerId: account.providerId, at: new Date().toISOString() };
-      if (state.accounts[account.providerId]?.tempQuota) {
-        entry.tempQuota = state.accounts[account.providerId].tempQuota;
-      }
+    // Network work per account (balance, check-in, key sync) runs in bounded
+    // parallel; accounts belong to independent sites and each holds its own
+    // per-identity reservation. State, history and claim writes stay serial in
+    // config order so one account cannot clobber another's ledger update.
+    const concurrency = Math.min(8, Math.max(1, Number(cfg.schedule?.concurrency) || 4));
+    const prepared = await mapLimit(cfg.accounts, concurrency, async account => {
+      if (account.enabled === false) return null;
+      const day = accountDay(account, cfg);
+      const previous = state.accounts[account.providerId] ?? {};
+      const entry = { ...previous, name: account.name, providerId: account.providerId, at: new Date().toISOString() };
+      if (previous.tempQuota) entry.tempQuota = previous.tempQuota;
       try { entry.balance = await fetchBalance(account); }
       catch (e) { entry.balance = { error: e.message }; }
 
       // 设了 checkinTime 的账号不在全局轮次签到（手动触发除外），由单独的定时 pass 签；
       // 保留其上次签到结果，避免被本轮覆盖。
       const deferred = account.checkinTime && reason !== "manual";
-      const previous = state.accounts[account.providerId] ?? {};
       if (previous.checkinAttempts) entry.checkinAttempts = previous.checkinAttempts;
       if (previous.checkin) entry.checkin = previous.checkin;
-      const pendingBackoff = verifyPendingInBackoff(previous.checkin, previous.checkinAttempts, today);
+      const pendingBackoff = verifyPendingInBackoff(previous.checkin, previous.checkinAttempts, day);
       if (pendingBackoff && !Number.isFinite(Date.parse(previous.checkin?.at ?? ''))) {
         entry.checkin = { ...previous.checkin, at: new Date().toISOString() };
       }
-      const doneToday = (DEFINITIVE.has(previous.checkin?.outcome) && previous.checkinAttempts?.date === today)
-        || existsSync(claimPath(paths, account.providerId, today));
-
+      const doneToday = (DEFINITIVE.has(previous.checkin?.outcome) && previous.checkinAttempts?.date === day)
+        || existsSync(claimPath(paths, account.providerId, day));
+      let ranCheckin = false;
       if (!manualOnly(account) && !deferred && !doneToday && !pendingBackoff &&
-          attemptsToday(state, account.providerId, today) < MAX_CHECKIN_ATTEMPTS) {
-        const reservation = await acquireLease(paths, reservationName(account, today));
-        if (!reservation) {
-          completed = false;
-          continue;
-        }
-        try { entry.checkin = await checkin(account, cfg.solver, today, { paths }); }
+          attemptsToday(state, account.providerId, day) < MAX_CHECKIN_ATTEMPTS) {
+        const reservation = await acquireLease(paths, reservationName(account, day));
+        if (!reservation) return { blocked: true, account, day };
+        try { entry.checkin = await checkin(account, cfg.solver, day, { paths }); }
         catch (e) { entry.checkin = outcomeOf("error", "network", e.message); }
         finally { await releaseLease(reservation); }
+        ranCheckin = true;
+      }
+      try { entry.keySync = await syncKey(account, paths, cfg); }
+      catch (e) { entry.keySync = { action: "error", message: e.message }; }
+      return { account, day, entry, ranCheckin };
+    });
+
+    for (const item of prepared) {
+      if (!item) continue;
+      if (item.blocked) { completed = false; continue; }
+      const { account, day, entry, ranCheckin } = item;
+      if (ranCheckin) {
         entry.checkin.at = new Date().toISOString();
-        bumpAttempts(state, account.providerId, today);
+        bumpAttempts(state, account.providerId, day);
         entry.checkinAttempts = state.accounts[account.providerId].checkinAttempts;
-        await recordCheckin(paths, account, entry.checkin, reason, today);
+        await recordCheckin(paths, account, entry.checkin, reason, day);
         if (DEFINITIVE.has(entry.checkin.outcome)) {
           await mkdir(paths.claims, { recursive: true, mode: 0o700 }).catch(() => {});
-          await writeFile(claimPath(paths, account.providerId, today),
+          await writeFile(claimPath(paths, account.providerId, day),
             new Date().toISOString(), { mode: 0o600 }).catch(() => {});
         }
       }
-
-      try { entry.keySync = await syncKey(account, paths, cfg); }
-      catch (e) { entry.keySync = { action: "error", message: e.message }; }
-
       state.accounts[account.providerId] = entry;
       log(`${account.name}: 余额=${entry.balance?.balance ?? entry.balance?.error ?? "?"} 签到=${entry.checkin?.outcome ?? "-"} key=${entry.keySync?.action}`);
       await writeJsonAtomic(paths.state, state);
